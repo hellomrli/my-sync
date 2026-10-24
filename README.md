@@ -6,6 +6,21 @@
 > 当前状态：核心引擎与 CLI 已完成并测试；桌面 UI 可构建；四家网盘适配器已实现但**未联调**
 > （没有真实账号）。详见 [路线图](docs/roadmap.md)。
 
+## 下载（v0.1.0）
+
+仓库：<https://github.com/hellomrli/my-sync>（private，需要登录对应账号）
+发布页：<https://github.com/hellomrli/my-sync/releases/tag/v0.1.0>
+
+| 平台 | 文件 |
+|---|---|
+| Windows | `MySync-0.1.0-windows-x64-setup.exe` |
+| Linux | `MySync-0.1.0-linux-amd64.deb` |
+| macOS (Apple Silicon) | `MySync-0.1.0-macos-arm64.dmg` |
+| Android | `mysync-0.1.0-android-debug.apk` |
+| CLI | `mysync-0.1.0-{linux-x64,windows-x64,macos-arm64}-cli.*` |
+
+安装包均未签名：Windows 走 SmartScreen「仍要运行」，macOS 右键 → 打开，Android 需允许安装未知来源。
+
 ## 为什么是「版本化增量」而不是同步盘
 
 | 行为 | 普通同步盘 | MySync |
