@@ -15,7 +15,7 @@
         tools:ignore="ScopedStorage" />
 
     <application
-        android:name=".MySyncApp"
+        android:name=".MySyncApplication"
         android:allowBackup="false"
         android:icon="@android:drawable/ic_dialog_info"
         android:label="@string/app_name"
@@ -39,7 +39,7 @@
 
         <receiver
             android:name=".work.BootReceiver"
-            android:exported="false">
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>

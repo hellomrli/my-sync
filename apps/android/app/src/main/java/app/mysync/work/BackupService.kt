@@ -6,7 +6,7 @@ import android.app.Service
 import android.content.Intent
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
-import app.mysync.MySyncApp
+import app.mysync.MySyncApplication
 import app.mysync.core.CoreApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,7 +37,7 @@ class BackupService : Service() {
     }
 
     private fun notification(text: String): Notification =
-        NotificationCompat.Builder(this, MySyncApp.CHANNEL_BACKUP)
+        NotificationCompat.Builder(this, MySyncApplication.CHANNEL_BACKUP)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle("MySync 备份")
             .setContentText(text)

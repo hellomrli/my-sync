@@ -5,7 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
 
-class MySyncApp : Application() {
+class MySyncApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -20,12 +20,9 @@ class MySyncApp : Application() {
                 },
             )
         }
-        app = this
     }
 
     companion object {
         const val CHANNEL_BACKUP = "mysync.backup"
-        lateinit var app: MySyncApp
-            private set
     }
 }
