@@ -665,13 +665,14 @@ async fn restore_snapshot(
     .await
     .map_err(|e| e.to_string())?;
 
+    let message = restore::summarize(&report);
     Ok(RestoreReportDto {
         snapshot_id: report.snapshot_id,
         files: report.files,
         bytes: report.bytes,
         skipped: report.skipped,
         failed_files: report.failed.len() as u64,
-        message: restore::summarize(&report),
+        message,
     })
 }
 
