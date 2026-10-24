@@ -1,0 +1,37 @@
+[package]
+name = "mysync-providers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mysync-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+bytes.workspace = true
+reqwest.workspace = true
+url.workspace = true
+percent-encoding.workspace = true
+ulid.workspace = true
+md-5.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+rand.workspace = true
+aes.workspace = true
+cbc.workspace = true
+quick-xml.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+httpdate.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

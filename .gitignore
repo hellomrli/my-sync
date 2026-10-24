@@ -1,0 +1,14 @@
+/target
+**/target
+node_modules/
+dist/
+.gradle/
+local.properties
+*.so
+!apps/android/app/src/main/jniLibs/.gitkeep
+*.db
+*.db-wal
+*.db-shm
+/data/
+.DS_Store
+*.log
