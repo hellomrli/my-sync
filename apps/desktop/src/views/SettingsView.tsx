@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import { openPath } from "@tauri-apps/plugin-opener";
 import { api, type AppInfo, type DeviceSummary, type Notify } from "../api";
 
 export default function SettingsView(props: { summary: DeviceSummary | null; notify: Notify }) {
@@ -32,9 +31,15 @@ export default function SettingsView(props: { summary: DeviceSummary | null; not
         <div className="row-actions">
           <button
             className="btn btn-ghost"
-            onClick={() => info && openPath(info.dataDir).catch((e: unknown) => props.notify("err", String(e)))}
+            onClick={() => {
+              if (!info) return;
+              navigator.clipboard
+                ?.writeText(info.dataDir)
+                .then(() => props.notify("ok", "路径已复制"))
+                .catch(() => props.notify("info", info.dataDir));
+            }}
           >
-            打开数据目录
+            复制数据目录
           </button>
         </div>
         <p className="muted">
