@@ -5,7 +5,7 @@
 use chrono::{DateTime, Utc};
 use mysync_core::{
     path as core_path, util, BackupPolicy, DeleteMode, Event, EventSink, FilterRules, Job,
-    ProviderAccount, ProviderKind, Schedule, Secret, SecretStore, SnapshotStatus, StorageProvider,
+    ProviderAccount, ProviderKind, Schedule, Secret, SecretStore, SnapshotStatus,
     Trigger,
 };
 use mysync_engine::{
@@ -415,28 +415,28 @@ async fn test_account(state: State<'_, AppState>, id: String) -> Result<Provider
         .ok_or_else(|| "账户不存在".to_string())?;
     let provider = (state.engine.factory)(&account).map_err(|e| e.to_string())?;
     let caps = provider.capabilities();
-    let mut entries = Vec::new();
-    let mut message = String::new();
-    let mut quota = None;
-    match provider.list("/").await {
+    let (entries, message) = match provider.list("/").await {
         Ok(list) => {
-            for e in list.iter().take(50) {
-                entries.push(RemoteEntryDto {
-                    path: e.path.clone(),
+            let entries = list
+                .iter()
+                .take(50)
+                .map(|e| RemoteEntryDto {
                     name: core_path::name_remote(&e.path).to_string(),
+                    path: e.path.clone(),
                     kind: if e.is_dir() { "dir".into() } else { "file".into() },
                     size: e.size,
-                });
-            }
-            message = format!("连接成功，根目录 {} 项", list.len());
+                })
+                .collect::<Vec<_>>();
+            (entries, format!("连接成功，根目录 {} 项", list.len()))
         }
-        Err(e) => message = format!("连接失败：{e}"),
-    }
-    if let Ok(Some(q)) = provider.quota().await {
-        quota = Some((q.used, q.total));
-    }
+        Err(e) => (Vec::new(), format!("连接失败：{e}")),
+    };
+    let quota = match provider.quota().await {
+        Ok(Some(q)) => Some((q.used, q.total)),
+        _ => None,
+    };
     Ok(ProviderTestDto {
-        ok: quota.is_some() || !entries.is_empty() || !message.starts_with("连接失败"),
+        ok: !message.starts_with("连接失败"),
         message,
         capabilities: caps.badges().iter().map(|s| s.to_string()).collect(),
         quota_used: quota.map(|q| q.0),
@@ -466,11 +466,15 @@ async fn browse_remote(
     });
     Ok(list
         .into_iter()
-        .map(|e| RemoteEntryDto {
-            name: core_path::name_remote(&e.path).to_string(),
-            path: e.path,
-            kind: if e.is_dir() { "dir".into() } else { "file".into() },
-            size: e.size,
+        .map(|e| {
+            let name = core_path::name_remote(&e.path).to_string();
+            let kind = if e.is_dir() { "dir" } else { "file" };
+            RemoteEntryDto {
+                name,
+                path: e.path,
+                kind: kind.into(),
+                size: e.size,
+            }
         })
         .collect())
 }
@@ -666,7 +670,7 @@ async fn restore_snapshot(
         files: report.files,
         bytes: report.bytes,
         skipped: report.skipped,
-        failed_files: report.failed.len(),
+        failed_files: report.failed.len() as u64,
         message: restore::summarize(&report),
     })
 }
