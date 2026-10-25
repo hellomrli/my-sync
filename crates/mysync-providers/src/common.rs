@@ -5,6 +5,24 @@ use mysync_core::{PResult, ProviderError};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+pub struct CredentialWriter {
+    pub account_id: String,
+    pub store: std::sync::Arc<dyn mysync_core::SecretStore>,
+}
+
+impl CredentialWriter {
+    pub fn save(&self, access: &str, refresh: Option<&str>) -> PResult<()> {
+        let mut changes = mysync_core::Secret::new();
+        changes.set("access_token", access);
+        if let Some(refresh) = refresh {
+            changes.set("refresh_token", refresh);
+        }
+        self.store
+            .patch(&self.account_id, &changes)
+            .map_err(|e| ProviderError::Local(format!("Cannot persist rotated credentials: {e}")))
+    }
+}
+
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
@@ -16,11 +34,7 @@ pub fn http_client() -> reqwest::Client {
 }
 
 /// 指数退避重试。只重试「可重试」错误；取消立即返回。
-pub async fn retry<F, Fut, T>(
-    attempts: u32,
-    cancel: &CancellationToken,
-    mut op: F,
-) -> PResult<T>
+pub async fn retry<F, Fut, T>(attempts: u32, cancel: &CancellationToken, mut op: F) -> PResult<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = PResult<T>>,
@@ -63,10 +77,9 @@ pub fn http_status_error(status: u16, path: &str, body: &str) -> ProviderError {
         },
         429 => ProviderError::RateLimited("请求过于频繁".into()),
         507 => ProviderError::QuotaExceeded("网盘空间不足".into()),
-        s if (500..600).contains(&s) => ProviderError::remote_retryable(
-            s.to_string(),
-            format!("服务端错误：{snippet}"),
-        ),
+        s if (500..600).contains(&s) => {
+            ProviderError::remote_retryable(s.to_string(), format!("服务端错误：{snippet}"))
+        }
         s => ProviderError::remote(s.to_string(), snippet),
     }
 }
@@ -100,9 +113,7 @@ pub fn encode_path(path: &str) -> String {
 }
 
 pub fn parse_http_date(s: &str) -> Option<DateTime<Utc>> {
-    httpdate::parse_http_date(s)
-        .ok()
-        .map(DateTime::<Utc>::from)
+    httpdate::parse_http_date(s).ok().map(DateTime::<Utc>::from)
 }
 
 pub fn parse_rfc3339(s: &str) -> Option<DateTime<Utc>> {
@@ -136,13 +147,19 @@ pub fn jstr(v: &serde_json::Value, key: &str) -> Option<String> {
 
 pub fn ju64(v: &serde_json::Value, key: &str) -> u64 {
     v.get(key)
-        .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|x| {
+            x.as_u64()
+                .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+        })
         .unwrap_or(0)
 }
 
 pub fn ji64(v: &serde_json::Value, key: &str) -> i64 {
     v.get(key)
-        .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|x| {
+            x.as_i64()
+                .or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+        })
         .unwrap_or(0)
 }
 
@@ -153,7 +170,10 @@ mod tests {
     #[test]
     fn encodes_segments() {
         assert_eq!(encode_path("/a b/c#d"), "/a%20b/c%23d");
-        assert_eq!(encode_path("/中文/文件.txt"), "/%E4%B8%AD%E6%96%87/%E6%96%87%E4%BB%B6.txt");
+        assert_eq!(
+            encode_path("/中文/文件.txt"),
+            "/%E4%B8%AD%E6%96%87/%E6%96%87%E4%BB%B6.txt"
+        );
     }
 
     #[test]

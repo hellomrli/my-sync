@@ -8,8 +8,8 @@ use crate::{EngineError, Result};
 use chrono::{DateTime, Utc};
 use mysync_core::hash::hash_file;
 use mysync_core::{
-    path, ContentHashes, DeleteMode, Event, EventSink, FileSource, FileStatus, Job, ProviderAccount,
-    ProviderError, ResumeState, RunStats, SecretStore, Snapshot, SnapshotStatus, StorageProvider,
+    path, ContentHashes, Event, EventSink, FileStatus, Job, ProviderAccount, ProviderError,
+    ResumeState, RunStats, SecretStore, Snapshot, SnapshotStatus, StagedFile, StorageProvider,
     TransferObserver, Trigger, UploadFailure, UploadTask,
 };
 use mysync_index::{Db, EntryRow, UploadSession};
@@ -22,9 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 /// 引擎不直接依赖具体网盘：由调用方（CLI / 桌面端 / Android）注入构造器，
 /// 测试里换成内存网盘即可完整验证语义。
-pub type ProviderFactory = Arc<
-    dyn Fn(&ProviderAccount) -> mysync_core::PResult<Arc<dyn StorageProvider>> + Send + Sync,
->;
+pub type ProviderFactory =
+    Arc<dyn Fn(&ProviderAccount) -> mysync_core::PResult<Arc<dyn StorageProvider>> + Send + Sync>;
 
 pub struct BackupEngine {
     pub db: Arc<Db>,
@@ -55,7 +54,7 @@ impl Default for RunOptions {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RunReport {
     pub snapshot_id: String,
     pub status: SnapshotStatus,
@@ -73,11 +72,20 @@ struct FileOutcome {
     error: Option<String>,
 }
 
+struct TransferContext<'a> {
+    snapshot_id: &'a str,
+    cancel: &'a CancellationToken,
+    sink: &'a Arc<dyn EventSink>,
+    index: u64,
+    total: u64,
+}
+
 struct SinkObserver {
     sink: Arc<dyn EventSink>,
     job_id: String,
     path: String,
     last: AtomicU64,
+    checkpoint: Option<(Arc<Db>, UploadSession)>,
 }
 
 impl SinkObserver {
@@ -87,11 +95,24 @@ impl SinkObserver {
             job_id: job_id.to_string(),
             path: path.to_string(),
             last: AtomicU64::new(0),
+            checkpoint: None,
         }
     }
 }
 
 impl TransferObserver for SinkObserver {
+    fn on_checkpoint(&self, state: &ResumeState) -> mysync_core::PResult<()> {
+        if let Some((db, template)) = &self.checkpoint {
+            let mut session = template.clone();
+            session.upload_id = state.upload_id.clone();
+            session.offset = state.offset;
+            session.data = state.data.clone();
+            db.save_upload_session(&session)
+                .map_err(|e| ProviderError::Local(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn on_progress(&self, sent: u64, total: u64) {
         let last = self.last.load(Ordering::Relaxed);
         // 每 4MiB 或完成时回报一次，避免 UI 被高频事件淹没
@@ -116,6 +137,22 @@ impl TransferObserver for SinkObserver {
 }
 
 impl BackupEngine {
+    pub fn operation_lock(
+        &self,
+        account: &ProviderAccount,
+    ) -> Result<mysync_core::lock::OperationLock> {
+        let key = format!(
+            "{}:{:?}:{}",
+            account.kind.as_str(),
+            account.endpoint,
+            account.extra
+        );
+        Ok(mysync_core::lock::OperationLock::acquire(
+            &self.data_dir.join("locks"),
+            &key,
+        )?)
+    }
+
     pub fn new(
         db: Arc<Db>,
         secrets: Arc<dyn SecretStore>,
@@ -146,8 +183,12 @@ impl BackupEngine {
             .get_account(&job.provider_id)?
             .ok_or_else(|| EngineError::AccountNotFound(job.provider_id.clone()))?;
         if !account.enabled {
-            return Err(EngineError::Other(format!("网盘账户「{}」已被禁用", account.label)));
+            return Err(EngineError::Other(format!(
+                "网盘账户「{}」已被禁用",
+                account.label
+            )));
         }
+        let _operation = self.operation_lock(&account)?;
         let provider = (self.factory)(&account)?;
         let snapshot_id = ulid::Ulid::new().to_string();
 
@@ -173,7 +214,7 @@ impl BackupEngine {
         }
 
         let outcome = self
-            .run_inner(&job, provider, &snapshot_id, &opts, &sink)
+            .run_inner(&job, provider.clone(), &snapshot_id, &opts, &sink)
             .await;
 
         match outcome {
@@ -192,6 +233,20 @@ impl BackupEngine {
                     };
                     self.db
                         .finish_snapshot(&snapshot_id, status, &stats, err.as_deref())?;
+                    if status == SnapshotStatus::Ok {
+                        match prune::prune(&self.db, &job, provider.as_ref(), &opts.cancel).await {
+                            Ok((snapshots, versions)) => sink.emit(Event::Pruned {
+                                job_id: job.id.clone(),
+                                snapshots,
+                                versions,
+                            }),
+                            Err(e) => sink.emit(Event::Log {
+                                job_id: job.id.clone(),
+                                level: "warn".into(),
+                                message: format!("Backup committed; cleanup deferred: {e}"),
+                            }),
+                        }
+                    }
                 }
                 sink.emit(Event::JobFinished {
                     job_id: job.id.clone(),
@@ -206,7 +261,7 @@ impl BackupEngine {
                 })
             }
             Err(e) => {
-                let cancelled = matches!(e, EngineError::Cancelled);
+                let cancelled = opts.cancel.is_cancelled() || matches!(e, EngineError::Cancelled);
                 if !opts.dry_run {
                     let stats = RunStats {
                         duration_ms: started.elapsed().as_millis() as u64,
@@ -248,6 +303,7 @@ impl BackupEngine {
                 job_id: job.id.clone(),
                 phase: mysync_core::event::Phase::Connect,
             });
+            crate::repository::ensure_owned(self, job, provider.as_ref(), cancel).await?;
             for dir in [
                 job.current_prefix(),
                 job.meta_prefix(),
@@ -262,7 +318,21 @@ impl BackupEngine {
             job_id: job.id.clone(),
             phase: mysync_core::event::Phase::Scan,
         });
-        let scan = scanner::scan(&job.local_root, &job.filter, cancel)?;
+        let root = job.local_root.clone();
+        let mut filter = job.filter.clone();
+        if job.policy.skip_larger_than > 0 {
+            filter.max_file_size = Some(
+                filter
+                    .max_file_size
+                    .filter(|v| *v > 0)
+                    .unwrap_or(u64::MAX)
+                    .min(job.policy.skip_larger_than),
+            );
+        }
+        let token = cancel.clone();
+        let scan = tokio::task::spawn_blocking(move || scanner::scan(&root, &filter, &token))
+            .await
+            .map_err(|e| EngineError::Other(format!("Scanner failed: {e}")))??;
         stats.scanned_files = scan.files.len() as u64;
         stats.scanned_bytes = scan.total_bytes;
         sink.emit(Event::ScanProgress {
@@ -299,15 +369,34 @@ impl BackupEngine {
             bytes: plan.bytes,
         });
 
-        // 仅 mtime 变化的文件：更新索引，不传
+        if opts.dry_run {
+            return Ok((stats, Vec::new()));
+        }
+
+        // Only commit metadata after the dry-run boundary.
         for item in plan.items.iter() {
             if matches!(item.action, Action::Touch) {
-                self.db.touch_entry_mtime(&job.id, &item.rel, item.mtime_ns)?;
+                self.db
+                    .touch_entry_mtime(&job.id, &item.rel, item.mtime_ns)?;
             }
         }
 
-        if opts.dry_run {
-            return Ok((stats, Vec::new()));
+        // Serialize directory creation for ID-based providers that allow duplicate
+        // names. Data transfers can safely run concurrently after this barrier.
+        for dir in &scan.dirs {
+            provider
+                .ensure_dir(&format!("{}/{}", job.current_prefix(), dir))
+                .await?;
+        }
+        for item in &plan.items {
+            let hash = match &item.action {
+                Action::Upload { retire, .. } | Action::Delete { retire } => retire,
+                _ => continue,
+            };
+            if let Some(hash) = hash {
+                let version = format!("{}/{}/{}", job.versions_prefix(), hash, item.rel);
+                provider.ensure_dir(&path::parent_remote(&version)).await?;
+            }
         }
 
         sink.emit(Event::Phase {
@@ -317,11 +406,7 @@ impl BackupEngine {
 
         let items: Vec<PlanItem> = plan.upload_items().cloned().collect();
         let total = items.len() as u64;
-        let parallel = opts
-            .parallel
-            .unwrap_or(job.policy.parallel)
-            .max(1)
-            .min(16);
+        let parallel = opts.parallel.unwrap_or(job.policy.parallel).clamp(1, 16);
         let counter = Arc::new(AtomicU64::new(0));
 
         let outcomes: Vec<FileOutcome> = {
@@ -335,7 +420,16 @@ impl BackupEngine {
                     async move {
                         let index = counter.fetch_add(1, Ordering::SeqCst) + 1;
                         self.transfer_one(
-                            job, provider, &item, snapshot_id, &cancel, &sink, index, total,
+                            job,
+                            provider,
+                            &item,
+                            TransferContext {
+                                snapshot_id,
+                                cancel: &cancel,
+                                sink: &sink,
+                                index,
+                                total,
+                            },
                         )
                         .await
                     }
@@ -352,6 +446,11 @@ impl BackupEngine {
             stats.retired_versions += u64::from(o.retired);
             if let Some(err) = o.error {
                 stats.failed_files += 1;
+                sink.emit(Event::FileFailed {
+                    job_id: job.id.clone(),
+                    path: o.rel.clone(),
+                    error: err.clone(),
+                });
                 failures.push((o.rel, err));
             }
         }
@@ -361,44 +460,56 @@ impl BackupEngine {
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            match &item.action {
-                Action::Delete { retire } => {
-                    let result = if let Some(old_hash) = retire {
-                        self.retire(provider.as_ref(), job, &item.rel, old_hash, cancel)
+            if let Action::Delete { retire } = &item.action {
+                let result = if let Some(old_hash) = retire {
+                    match self
+                        .retire(provider.as_ref(), job, &item.rel, old_hash, cancel)
+                        .await
+                    {
+                        Ok(()) => match provider
+                            .delete(&format!("{}/{}", job.current_prefix(), item.rel))
                             .await
-                    } else {
-                        let remote = format!("{}/{}", job.current_prefix(), item.rel);
-                        match provider.delete(&remote).await {
+                        {
                             Ok(()) | Err(ProviderError::NotFound(_)) => Ok(()),
                             Err(e) => Err(e.into()),
+                        },
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    let remote = format!("{}/{}", job.current_prefix(), item.rel);
+                    match provider.delete(&remote).await {
+                        Ok(()) | Err(ProviderError::NotFound(_)) => Ok(()),
+                        Err(e) => Err(e.into()),
+                    }
+                };
+                match result {
+                    Ok(()) => {
+                        if retire.is_some() {
+                            stats.retired_versions += 1;
+                        } else {
+                            stats.deleted_remote += 1;
                         }
-                    };
-                    match result {
-                        Ok(()) => {
-                            if retire.is_some() {
-                                stats.retired_versions += 1;
+                        self.db.delete_entry(&job.id, &item.rel)?;
+                        sink.emit(Event::FileFinished {
+                            job_id: job.id.clone(),
+                            path: item.rel.clone(),
+                            status: if retire.is_some() {
+                                FileStatus::Retired
                             } else {
-                                stats.deleted_remote += 1;
-                            }
-                            self.db.delete_entry(&job.id, &item.rel)?;
-                            sink.emit(Event::FileFinished {
-                                job_id: job.id.clone(),
-                                path: item.rel.clone(),
-                                status: if retire.is_some() {
-                                    FileStatus::Retired
-                                } else {
-                                    FileStatus::Deleted
-                                },
-                            });
-                        }
-                        Err(e) => {
-                            stats.failed_files += 1;
-                            failures.push((item.rel.clone(), e.to_string()));
-                        }
+                                FileStatus::Deleted
+                            },
+                        });
+                    }
+                    Err(e) => {
+                        stats.failed_files += 1;
+                        failures.push((item.rel.clone(), e.to_string()));
                     }
                 }
-                _ => {}
             }
+        }
+
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
         }
 
         // 清单：以索引（= 远端真实状态）为准，保证可恢复
@@ -407,7 +518,11 @@ impl BackupEngine {
             phase: mysync_core::event::Phase::Manifest,
         });
         let entries = self.db.load_entries(&job.id)?;
-        let deleted: Vec<String> = plan.delete_items().map(|i| i.rel.clone()).collect();
+        let deleted: Vec<String> = plan
+            .delete_items()
+            .filter(|i| !entries.contains_key(&i.rel))
+            .map(|i| i.rel.clone())
+            .collect();
         let manifest = manifest::build(
             job,
             snapshot_id,
@@ -433,19 +548,6 @@ impl BackupEngine {
             remote,
         });
 
-        // 清理
-        sink.emit(Event::Phase {
-            job_id: job.id.clone(),
-            phase: mysync_core::event::Phase::Prune,
-        });
-        if let Ok((snaps, versions)) = prune::prune(&self.db, job, provider.as_ref(), cancel).await {
-            sink.emit(Event::Pruned {
-                job_id: job.id.clone(),
-                snapshots: snaps,
-                versions,
-            });
-        }
-
         Ok((stats, failures))
     }
 
@@ -466,7 +568,7 @@ impl BackupEngine {
         }
         for item in plan.items.iter_mut() {
             let needs = match item.action {
-                Action::Skip | Action::Touch => remote.get(&item.rel).map(|s| *s) != Some(item.size),
+                Action::Skip | Action::Touch => remote.get(&item.rel).copied() != Some(item.size),
                 _ => false,
             };
             if needs {
@@ -475,7 +577,10 @@ impl BackupEngine {
                     hashes: None,
                     is_update: false,
                 };
+                item.blake3 = None;
+                item.md5 = None;
                 plan.uploads += 1;
+                plan.skips = plan.skips.saturating_sub(1);
                 plan.bytes += item.size;
             }
         }
@@ -487,12 +592,15 @@ impl BackupEngine {
         job: &Job,
         provider: Arc<dyn StorageProvider>,
         item: &PlanItem,
-        snapshot_id: &str,
-        cancel: &CancellationToken,
-        sink: &Arc<dyn EventSink>,
-        index: u64,
-        total: u64,
+        context: TransferContext<'_>,
     ) -> FileOutcome {
+        let TransferContext {
+            snapshot_id,
+            cancel,
+            sink,
+            index,
+            total,
+        } = context;
         let fail = |err: String| FileOutcome {
             rel: item.rel.clone(),
             status: FileStatus::Failed,
@@ -518,14 +626,44 @@ impl BackupEngine {
         });
 
         let needs_md5 = provider.capabilities().needs_md5;
-        let (blake3, md5, hashes_from_plan) = match (&item.blake3, &item.md5) {
-            (Some(b), md5) => (b.clone(), md5.clone(), true),
-            _ => match hash_file(&item.abs, needs_md5, Some(cancel)).await {
-                Ok(h) => (h.blake3, h.md5, false),
-                Err(e) => return fail(format!("读取本地文件失败: {e}")),
-            },
+        let input = match mysync_core::local::LocalRoot::open(&job.local_root)
+            .and_then(|root| root.open_file(&item.rel))
+        {
+            Ok(Some(input)) => input,
+            Ok(None) => return fail("Source disappeared after scan".into()),
+            Err(error) => return fail(format!("Unsafe source: {error}")),
         };
-        let _ = hashes_from_plan;
+        let staged = match StagedFile::capture_file(
+            input,
+            &self.data_dir.join("staging"),
+            needs_md5,
+            cancel,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => return fail(format!("Staging failed: {e}")),
+        };
+        if staged.source.size() != item.size
+            || (item.mtime.is_some() && staged.modified != item.mtime)
+            || item
+                .blake3
+                .as_ref()
+                .is_some_and(|h| h != &staged.hashes.blake3)
+        {
+            return fail("Source changed after scan/plan; retry later".into());
+        }
+        let blake3 = staged.hashes.blake3.clone();
+        let md5 = staged.hashes.md5.clone();
+        if item.size > provider.capabilities().max_file_size {
+            return fail(
+                ProviderError::TooLarge {
+                    size: item.size,
+                    limit: provider.capabilities().max_file_size,
+                }
+                .to_string(),
+            );
+        }
 
         // 旧内容归档：先挪进 versions，再覆盖
         let mut retired = false;
@@ -549,36 +687,62 @@ impl BackupEngine {
             md5: md5.clone(),
             ..Default::default()
         };
-        let source = match FileSource::open(&item.abs) {
+        if let Err(e) = provider.ensure_dir(&path::parent_remote(&remote)).await {
+            return fail(e.to_string());
+        }
+        let saved = match self.db.load_upload_session(&job.id, &item.rel) {
             Ok(s) => s,
-            Err(e) => return fail(format!("打开本地文件失败: {e}")),
+            Err(e) => return fail(e.to_string()),
         };
-
-        let mut resume: Option<ResumeState> = self
-            .db
-            .load_upload_session(&job.id, &item.rel)
-            .ok()
-            .flatten()
+        let mut resume = saved
+            .filter(|s| {
+                s.size == item.size
+                    && s.mtime_ns == item.mtime_ns
+                    && s.remote_path == remote
+                    && s.blake3 == blake3
+                    && s.offset <= item.size
+            })
             .map(|s| ResumeState {
                 upload_id: s.upload_id,
                 offset: s.offset,
                 data: s.data,
             });
+        if resume.is_none() {
+            if let Err(e) = self.db.delete_upload_session(&job.id, &item.rel) {
+                return fail(e.to_string());
+            }
+        }
+        let checkpoint = UploadSession {
+            job_id: job.id.clone(),
+            path: item.rel.clone(),
+            size: item.size,
+            mtime_ns: item.mtime_ns,
+            remote_path: remote.clone(),
+            blake3: blake3.clone(),
+            upload_id: None,
+            offset: 0,
+            data: serde_json::Value::Null,
+            created_at: Utc::now(),
+        };
 
         for attempt in 0..2u32 {
-            let observer = SinkObserver::new(sink.clone(), &job.id, &item.rel);
+            let mut observer = SinkObserver::new(sink.clone(), &job.id, &item.rel);
+            observer.checkpoint = Some((self.db.clone(), checkpoint.clone()));
             let task = UploadTask {
                 remote_path: &remote,
                 size: item.size,
                 mtime: item.mtime.map(DateTime::<Utc>::from),
                 hashes: &content,
-                source: &source,
+                source: &staged.source,
                 resume: resume.as_ref(),
                 observer: &observer,
                 cancel,
             };
             match provider.upload(task).await {
                 Ok(outcome) => {
+                    if outcome.entry.size != item.size {
+                        return fail("Upload outcome has unexpected size".into());
+                    }
                     if job.policy.verify_after_upload {
                         match provider.stat(&remote).await {
                             Ok(Some(e)) if e.size == item.size => {}
@@ -586,6 +750,21 @@ impl BackupEngine {
                                 return fail("上传后校验失败：远端大小不符".into());
                             }
                             Err(e) => return fail(format!("上传后校验失败: {e}")),
+                        }
+                        let temp = match tempfile::NamedTempFile::new() {
+                            Ok(t) => t,
+                            Err(e) => return fail(e.to_string()),
+                        };
+                        if let Err(e) = provider
+                            .download(&remote, temp.path(), &manifest::QuietObserver, cancel)
+                            .await
+                        {
+                            return fail(e.to_string());
+                        }
+                        match hash_file(temp.path(), false, Some(cancel)).await {
+                            Ok(h) if h.blake3 == blake3 => {}
+                            Ok(_) => return fail("Uploaded content checksum mismatch".into()),
+                            Err(e) => return fail(e.to_string()),
                         }
                     }
                     let row = EntryRow::new(
@@ -614,19 +793,13 @@ impl BackupEngine {
                         error: None,
                     };
                 }
-                Err(UploadFailure::Interrupted { reason, resume: next }) => {
-                    let session = UploadSession {
-                        job_id: job.id.clone(),
-                        path: item.rel.clone(),
-                        size: item.size,
-                        mtime_ns: item.mtime_ns,
-                        remote_path: remote.clone(),
-                        upload_id: next.upload_id.clone(),
-                        offset: next.offset,
-                        data: next.data.clone(),
-                        created_at: Utc::now(),
-                    };
-                    let _ = self.db.save_upload_session(&session);
+                Err(UploadFailure::Interrupted {
+                    reason,
+                    resume: next,
+                }) => {
+                    if let Err(e) = observer.on_checkpoint(&next) {
+                        return fail(e.to_string());
+                    }
                     if attempt == 0 && !cancel.is_cancelled() {
                         resume = Some(next);
                         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -655,6 +828,11 @@ impl BackupEngine {
         let from = format!("{}/{}", job.current_prefix(), rel);
         let to = format!("{}/versions/{}/{}", job.meta_prefix(), old_hash, rel);
         if provider.stat(&to).await?.is_some() {
+            self.verify_archive(provider, &to, old_hash, cancel).await?;
+            self.db.set_meta(
+                &format!("archive:{}:{old_hash}", job.id),
+                &Utc::now().to_rfc3339(),
+            )?;
             return Ok(());
         }
         let parent = path::parent_remote(&to);
@@ -666,23 +844,55 @@ impl BackupEngine {
         } else if caps.server_side_copy {
             match provider.copy(&from, &to).await {
                 Ok(()) => {
-                    let _ = provider.delete(&from).await;
+                    self.verify_archive(provider, &to, old_hash, cancel).await?;
+                    match provider.delete(&from).await {
+                        Ok(()) | Err(ProviderError::NotFound(_)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
                     Ok(())
                 }
                 Err(e) => Err(e),
             }
         } else {
             Err(ProviderError::Unsupported(
-                "该网盘既不支持重命名也不支持复制，无法保留历史版本；请把删除策略改为 mirror".into(),
+                "该网盘既不支持重命名也不支持复制，无法保留历史版本；请把删除策略改为 mirror"
+                    .into(),
             ))
         };
 
         match moved {
-            Ok(()) => Ok(()),
-            // 远端本来就没有旧文件（比如上次已归档/被手工删掉），不必失败
-            Err(ProviderError::NotFound(_)) => Ok(()),
+            Ok(()) => {
+                self.verify_archive(provider, &to, old_hash, cancel).await?;
+                self.db.set_meta(
+                    &format!("archive:{}:{old_hash}", job.id),
+                    &Utc::now().to_rfc3339(),
+                )?;
+                Ok(())
+            }
+            Err(ProviderError::NotFound(_)) => Err(EngineError::Other(format!(
+                "Neither current nor archived content exists for {rel}; refusing to lose history"
+            ))),
             Err(e) => Err(e.into()),
         }
+    }
+
+    async fn verify_archive(
+        &self,
+        provider: &dyn StorageProvider,
+        remote: &str,
+        expected: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let temp = tempfile::NamedTempFile::new()?;
+        provider
+            .download(remote, temp.path(), &manifest::QuietObserver, cancel)
+            .await?;
+        if hash_file(temp.path(), false, Some(cancel)).await?.blake3 != expected {
+            return Err(EngineError::Other(
+                "Archived content failed verification; refusing to discard current data".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// 守护进程用：算出每个启用任务的下一次运行时间。
@@ -700,6 +910,3 @@ impl BackupEngine {
         Ok(out)
     }
 }
-
-/// 让 `DeleteMode` 的语义在编译期被引用，避免未使用告警。
-const _: DeleteMode = DeleteMode::Versioned;

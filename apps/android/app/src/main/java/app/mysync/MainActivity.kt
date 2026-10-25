@@ -19,6 +19,8 @@ class MainActivity : ComponentActivity() {
 
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val legacyStoragePermission =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -41,7 +43,10 @@ class MainActivity : ComponentActivity() {
      * 若上架 Google Play，应改为 SAF（content://）流式读取，核心侧增加一个 URI 源实现。
      */
     private fun requestAllFilesAccessIfNeeded() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            legacyStoragePermission.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE))
+            return
+        }
         if (Environment.isExternalStorageManager()) return
         runCatching {
             startActivity(

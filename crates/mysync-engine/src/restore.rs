@@ -2,15 +2,16 @@
 //!
 //! 恢复解析规则（关键）：
 //!   若某文件在目标快照之后被改过/删过，它的内容已被挪到 `.mysync/versions/<blake3>/<path>`；
-//!   否则仍在 `current/<path>`。因此只需比对「最新快照的哈希」即可决定去哪取，避免逐文件试错。
+//!   Otherwise it remains in current/. Always probe versions first: a failed
+//!   backup may already have moved content without publishing a successful snapshot.
 
 use crate::engine::BackupEngine;
 use crate::{EngineError, Result};
+use mysync_core::local::LocalRoot;
 use mysync_core::{
     path, Event, EventSink, FileStatus, Manifest, ManifestEntry, StorageProvider, TransferObserver,
 };
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
@@ -38,7 +39,7 @@ impl Default for RestoreOptions {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct RestoreReport {
     pub snapshot_id: String,
     pub files: u64,
@@ -64,6 +65,7 @@ pub async fn restore(
         .db
         .get_account(&job.provider_id)?
         .ok_or_else(|| EngineError::AccountNotFound(job.provider_id.clone()))?;
+    let _operation = engine.operation_lock(&account)?;
     let provider = (engine.factory)(&account)?;
 
     let (snapshot, manifest_json) = match &opts.snapshot_id {
@@ -76,45 +78,44 @@ pub async fn restore(
             .latest_ok_snapshot(job_id)?
             .ok_or_else(|| EngineError::Other("该任务还没有成功的快照".into()))?,
     };
+    if snapshot.job_id != job.id {
+        return Err(EngineError::Other(
+            "Snapshot belongs to a different job".into(),
+        ));
+    }
 
     let json = match manifest_json {
         Some(j) => j,
-        None => download_manifest(provider.as_ref(), &snapshot.manifest_remote).await?,
+        None => {
+            download_manifest(provider.as_ref(), &snapshot.manifest_remote, &opts.cancel).await?
+        }
     };
-    let manifest: Manifest = serde_json::from_str(&json)
-        .map_err(|e| EngineError::Other(format!("清单损坏: {e}")))?;
+    let manifest: Manifest =
+        serde_json::from_str(&json).map_err(|e| EngineError::Other(format!("清单损坏: {e}")))?;
 
-    // 最新快照的哈希表：判断目标快照里的内容是否仍是 current/
-    let latest = engine
-        .db
-        .latest_ok_snapshot(job_id)?
-        .and_then(|(_, j)| j)
-        .and_then(|j| serde_json::from_str::<Manifest>(&j).ok())
-        .map(|m| {
-            m.entries
-                .into_iter()
-                .map(|e| (e.path, e.blake3))
-                .collect::<HashMap<_, _>>()
-        })
-        .unwrap_or_default();
+    if manifest.schema != Manifest::SCHEMA
+        || manifest.job_id != job.id
+        || manifest.snapshot_id != snapshot.id
+        || manifest.root != job.remote_root
+    {
+        return Err(EngineError::Other(
+            "Manifest identity/schema does not match this repository".into(),
+        ));
+    }
 
     let dest_root = if opts.dest.as_os_str().is_empty() {
         job.local_root.clone()
     } else {
         opts.dest.clone()
     };
-    tokio::fs::create_dir_all(&dest_root)
-        .await
-        .map_err(|e| EngineError::Other(format!("创建恢复目录失败: {e}")))?;
+    let destination = LocalRoot::open(&dest_root)?;
 
     // 先建目录，保证空目录也能恢复
     for dir in &manifest.dirs {
         if !matches_filter(dir, &opts.only) {
             continue;
         }
-        if let Ok(rel) = path::safe_relative(dir) {
-            let _ = tokio::fs::create_dir_all(dest_root.join(rel)).await;
-        }
+        destination.create_dir(dir)?;
     }
 
     let mut report = RestoreReport {
@@ -129,23 +130,14 @@ pub async fn restore(
         if !matches_filter(&entry.path, &opts.only) {
             continue;
         }
-        match restore_one(
-            provider.as_ref(),
-            &job,
-            entry,
-            &latest,
-            &dest_root,
-            &opts,
-        )
-        .await
-        {
+        match restore_one(provider.as_ref(), &job, entry, &destination, &opts).await {
             Ok(Some(bytes)) => {
                 report.files += 1;
                 report.bytes += bytes;
                 sink.emit(Event::FileFinished {
                     job_id: job.id.clone(),
                     path: entry.path.clone(),
-                    status: FileStatus::Uploaded,
+                    status: FileStatus::Restored,
                 });
             }
             Ok(None) => {
@@ -179,82 +171,100 @@ async fn restore_one(
     provider: &dyn StorageProvider,
     job: &mysync_core::Job,
     entry: &ManifestEntry,
-    latest: &HashMap<String, String>,
-    dest_root: &Path,
+    destination: &LocalRoot,
     opts: &RestoreOptions,
 ) -> Result<Option<u64>> {
     let rel = path::safe_relative(&entry.path)?;
-    let dest = dest_root.join(&rel);
-    if dest.exists() && !opts.overwrite {
+    if entry.blake3.len() != 64 || !entry.blake3.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(EngineError::Other(
+            "Invalid content hash in manifest".into(),
+        ));
+    }
+    if destination.exists(&rel)? && !opts.overwrite {
         return Ok(None);
     }
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| EngineError::Other(format!("创建目录失败: {e}")))?;
+    let current = format!("{}/{}", job.current_prefix(), rel);
+    if entry.remote != current {
+        return Err(EngineError::Other(
+            "Manifest contains a remote path outside current/".into(),
+        ));
     }
-
-    // 目标内容是否仍是 current/
-    let still_current = latest
-        .get(&entry.path)
-        .map(|h| h == &entry.blake3)
-        .unwrap_or(false);
-
-    let remote = if still_current {
-        entry.remote.clone()
-    } else {
-        let version = format!(
-            "{}/versions/{}/{}",
-            job.meta_prefix(),
-            entry.blake3,
-            entry.path
-        );
-        match provider.stat(&version).await {
-            Ok(Some(_)) => version,
-            _ => entry.remote.clone(),
-        }
+    let version = format!("{}/{}/{}", job.versions_prefix(), entry.blake3, rel);
+    let mut candidates = match provider.stat(&version).await {
+        Ok(Some(_)) => vec![version],
+        Ok(None) | Err(mysync_core::ProviderError::NotFound(_)) => Vec::new(),
+        Err(e) => return Err(e.into()),
     };
-
-    let bytes = provider
-        .download(&remote, &dest, &Quiet, &opts.cancel)
-        .await?;
-
-    if opts.verify {
-        let h = mysync_core::hash::hash_file(&dest, false, Some(&opts.cancel)).await?;
-        if h.blake3 != entry.blake3 {
-            return Err(EngineError::Other(format!(
-                "校验失败 {}：清单 {} / 实际 {}",
-                entry.path, entry.blake3, h.blake3
-            )));
+    candidates.push(current);
+    let mut verified = None;
+    let mut errors = Vec::new();
+    // A damaged archive must not hide an intact copy still in current/.
+    // Every candidate is checked before it can replace the destination.
+    for remote in candidates {
+        let temporary = tempfile::NamedTempFile::new()?;
+        let result: Result<u64> = async {
+            let bytes = provider
+                .download(&remote, temporary.path(), &Quiet, &opts.cancel)
+                .await?;
+            if bytes != entry.size || temporary.as_file().metadata()?.len() != entry.size {
+                return Err(EngineError::Other(format!(
+                    "Size mismatch restoring {}",
+                    entry.path
+                )));
+            }
+            if opts.verify {
+                let h = mysync_core::hash::hash_file(temporary.path(), false, Some(&opts.cancel))
+                    .await?;
+                if h.blake3 != entry.blake3 {
+                    return Err(EngineError::Other(format!(
+                        "Checksum mismatch restoring {}",
+                        entry.path
+                    )));
+                }
+            }
+            Ok(bytes)
+        }
+        .await;
+        match result {
+            Ok(bytes) => {
+                verified = Some((temporary, bytes));
+                break;
+            }
+            Err(_) if opts.cancel.is_cancelled() => return Err(EngineError::Cancelled),
+            Err(error) => errors.push(format!("{remote}: {error}")),
         }
     }
+    let (temporary, bytes) = verified.ok_or_else(|| EngineError::Other(errors.join("; ")))?;
 
     // 还原修改时间
     if let Some(mtime) = entry.mtime {
-        let ft = filetime::FileTime::from_unix_time(mtime.timestamp(), mtime.timestamp_subsec_nanos());
-        let _ = filetime::set_file_mtime(&dest, ft);
+        let ft =
+            filetime::FileTime::from_unix_time(mtime.timestamp(), mtime.timestamp_subsec_nanos());
+        filetime::set_file_mtime(temporary.path(), ft)?;
     }
-    Ok(Some(bytes))
+    if opts.cancel.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    if destination.publish(&rel, temporary.path(), opts.overwrite)? {
+        Ok(Some(bytes))
+    } else {
+        Ok(None)
+    }
 }
 
-async fn download_manifest(provider: &dyn StorageProvider, remote: &str) -> Result<String> {
+async fn download_manifest(
+    provider: &dyn StorageProvider,
+    remote: &str,
+    cancel: &CancellationToken,
+) -> Result<String> {
     if remote.is_empty() {
         return Err(EngineError::Other(
             "本地没有该快照的清单，且快照未记录网盘位置".into(),
         ));
     }
-    let tmp = std::env::temp_dir().join(format!(
-        "mysync-manifest-{}.json",
-        ulid::Ulid::new()
-    ));
-    provider
-        .download(remote, &tmp, &Quiet, &CancellationToken::new())
-        .await?;
-    let raw = tokio::fs::read_to_string(&tmp)
-        .await
-        .map_err(|e| EngineError::Other(format!("读取清单失败: {e}")))?;
-    let _ = tokio::fs::remove_file(&tmp).await;
-    Ok(raw)
+    let manifest: Manifest =
+        crate::repository::read_json(provider, remote, 64 * 1024 * 1024, cancel).await?;
+    serde_json::to_string(&manifest).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// 恢复时给 UI 用的摘要（避免把内部类型泄漏到外壳层）。

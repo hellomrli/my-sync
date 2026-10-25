@@ -4,6 +4,7 @@ pub mod engine;
 pub mod manifest;
 pub mod planner;
 pub mod prune;
+pub mod repository;
 pub mod restore;
 pub mod scanner;
 

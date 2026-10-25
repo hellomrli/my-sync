@@ -1,0 +1,26 @@
+[package]
+name = "mysync-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mysync-core.workspace = true
+mysync-index.workspace = true
+mysync-engine.workspace = true
+mysync-providers.workspace = true
+mysync-sync.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+parking_lot.workspace = true
+ulid.workspace = true
+tracing.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rusqlite.workspace = true

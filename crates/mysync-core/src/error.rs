@@ -62,7 +62,10 @@ impl ProviderError {
     }
 
     pub fn is_auth(&self) -> bool {
-        matches!(self, ProviderError::AuthExpired(_) | ProviderError::Forbidden(_))
+        matches!(
+            self,
+            ProviderError::AuthExpired(_) | ProviderError::Forbidden(_)
+        )
     }
 
     /// 给用户看的简短分类，UI 上用来决定「重试 / 重新登录 / 跳过」。

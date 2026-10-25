@@ -7,22 +7,26 @@ pub mod config;
 pub mod error;
 pub mod event;
 pub mod hash;
+pub mod local;
+pub mod lock;
 pub mod model;
 pub mod path;
 pub mod provider;
 pub mod secret;
 pub mod source;
+pub mod sync;
 pub mod util;
 
 pub use error::{Error, PResult, ProviderError, Result};
 pub use event::{Event, EventSink, FileStatus, Phase};
 pub use model::{
     AuthKind, BackupPolicy, DeleteMode, FilterRules, Job, Manifest, ManifestEntry, Maturity,
-    ProviderAccount, ProviderKind, RunStats, Schedule, Snapshot, SnapshotStatus, Trigger,
+    ProviderAccount, ProviderKind, RepositoryBinding, RunStats, Schedule, Snapshot, SnapshotStatus,
+    Trigger,
 };
 pub use provider::{
     Capabilities, ContentHashes, EntryKind, Quota, RemoteEntry, ResumeState, StorageProvider,
     TransferObserver, UploadFailure, UploadOutcome, UploadTask,
 };
 pub use secret::{Secret, SecretStore};
-pub use source::FileSource;
+pub use source::{ByteSource, ByteStream, FileSource, MemorySource, StagedFile};

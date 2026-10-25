@@ -97,6 +97,8 @@ pub struct UploadSession {
     pub upload_id: Option<String>,
     pub offset: u64,
     pub data: serde_json::Value,
+    #[serde(default)]
+    pub blake3: String,
     pub created_at: DateTime<Utc>,
 }
 
@@ -106,11 +108,28 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
                 .map_err(|e| IndexError::Other(format!("创建数据目录失败: {e}")))?;
         }
-        Self::init(Connection::open(path)?)
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let actual = if path.exists() {
+            path.canonicalize()
+        } else {
+            parent
+                .canonicalize()
+                .map(|p| p.join(path.file_name().unwrap_or_default()))
+        }
+        .map_err(|e| IndexError::Other(e.to_string()))?;
+        let _migration = mysync_core::lock::OperationLock::acquire_wait(
+            &actual.parent().unwrap_or(Path::new(".")).join("db-locks"),
+            &actual.to_string_lossy(),
+        )
+        .map_err(|e| IndexError::Other(e.to_string()))?;
+        Self::init(Connection::open(actual)?)
     }
 
     pub fn open_memory() -> Result<Self> {
@@ -118,8 +137,9 @@ impl Db {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let db = Self {
             conn: Mutex::new(conn),
@@ -131,11 +151,14 @@ impl Db {
     fn migrate(&self) -> Result<()> {
         let conn = self.conn.lock();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version >= 1 {
-            return Ok(());
+        if version > 4 {
+            return Err(IndexError::Other(
+                "Database was created by a newer runtime; refusing downgrade".into(),
+            ));
         }
-        conn.execute_batch(
-            r#"
+        if version == 0 {
+            conn.execute_batch(
+                r#"
             BEGIN;
             CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, label TEXT NOT NULL,
@@ -169,7 +192,24 @@ impl Db {
             PRAGMA user_version = 1;
             COMMIT;
             "#,
-        )?;
+            )?;
+        }
+        if version < 2 {
+            conn.execute_batch(
+                "BEGIN; ALTER TABLE upload_sessions ADD COLUMN blake3 TEXT NOT NULL DEFAULT ''; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); PRAGMA user_version=2; COMMIT;"
+            )?;
+        }
+        if version < 3 {
+            conn.execute_batch("BEGIN; ALTER TABLE jobs ADD COLUMN repository TEXT NOT NULL DEFAULT 'null'; PRAGMA user_version=3; COMMIT;")?;
+        }
+        if version < 4 {
+            conn.execute_batch("BEGIN;
+                CREATE TABLE documents(kind TEXT NOT NULL,id TEXT NOT NULL,json TEXT NOT NULL,PRIMARY KEY(kind,id));
+                CREATE TABLE runtime_runs(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,status TEXT NOT NULL,json TEXT NOT NULL);
+                CREATE INDEX runtime_runs_task ON runtime_runs(task_id);
+                CREATE TABLE runtime_events(seq INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL,json TEXT NOT NULL);
+                PRAGMA user_version=4; COMMIT;")?;
+        }
         Ok(())
     }
 
@@ -217,9 +257,18 @@ impl Db {
     }
 
     pub fn delete_account(&self, id: &str) -> Result<()> {
-        self.conn
-            .lock()
-            .execute("DELETE FROM accounts WHERE id=?1", params![id])?;
+        let conn = self.conn.lock();
+        let referenced: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE provider_id=?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        if referenced > 0 {
+            return Err(IndexError::Other(
+                "Account is referenced by jobs; remove those jobs first".into(),
+            ));
+        }
+        conn.execute("DELETE FROM accounts WHERE id=?1", params![id])?;
         Ok(())
     }
 
@@ -227,17 +276,17 @@ impl Db {
     pub fn upsert_job(&self, job: &Job) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO jobs(id, name, provider_id, local_root, remote_root, filter, schedule, policy, enabled, created_at, updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+            "INSERT INTO jobs(id, name, provider_id, local_root, remote_root, filter, schedule, policy, enabled, created_at, updated_at, repository)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, provider_id=excluded.provider_id,
                 local_root=excluded.local_root, remote_root=excluded.remote_root,
                 filter=excluded.filter, schedule=excluded.schedule, policy=excluded.policy,
-                enabled=excluded.enabled, updated_at=excluded.updated_at",
+                enabled=excluded.enabled, updated_at=excluded.updated_at, repository=excluded.repository",
             params![
                 job.id, job.name, job.provider_id, job.local_root.to_string_lossy(), job.remote_root,
                 serde_json::to_string(&job.filter)?, serde_json::to_string(&job.schedule)?,
                 serde_json::to_string(&job.policy)?, job.enabled as i32,
-                ts(job.created_at), ts(job.updated_at),
+                ts(job.created_at), ts(job.updated_at), serde_json::to_string(&job.repository)?,
             ],
         )?;
         Ok(())
@@ -247,7 +296,7 @@ impl Db {
         let conn = self.conn.lock();
         Ok(conn
             .query_row(
-                "SELECT id, name, provider_id, local_root, remote_root, filter, schedule, policy, enabled, created_at, updated_at FROM jobs WHERE id=?1",
+                "SELECT id, name, provider_id, local_root, remote_root, filter, schedule, policy, enabled, created_at, updated_at, repository FROM jobs WHERE id=?1",
                 params![id],
                 map_job,
             )
@@ -257,22 +306,48 @@ impl Db {
     pub fn list_jobs(&self) -> Result<Vec<Job>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, name, provider_id, local_root, remote_root, filter, schedule, policy, enabled, created_at, updated_at FROM jobs ORDER BY created_at",
+            "SELECT id, name, provider_id, local_root, remote_root, filter, schedule, policy, enabled, created_at, updated_at, repository FROM jobs ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], map_job)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn delete_job(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
         for sql in [
             "DELETE FROM jobs WHERE id=?1",
             "DELETE FROM entries WHERE job_id=?1",
             "DELETE FROM snapshots WHERE job_id=?1",
             "DELETE FROM upload_sessions WHERE job_id=?1",
         ] {
-            conn.execute(sql, params![id])?;
+            tx.execute(sql, params![id])?;
         }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn import_repository(&self, job: &Job, snapshots: &[(Snapshot, String)]) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO jobs(id,name,provider_id,local_root,remote_root,filter,schedule,policy,enabled,created_at,updated_at,repository)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![job.id, job.name, job.provider_id, job.local_root.to_string_lossy(), job.remote_root,
+                serde_json::to_string(&job.filter)?, serde_json::to_string(&job.schedule)?,
+                serde_json::to_string(&job.policy)?, job.enabled as i32, ts(job.created_at), ts(job.updated_at),
+                serde_json::to_string(&job.repository)?],
+        )?;
+        for (snapshot, json) in snapshots {
+            tx.execute(
+                "INSERT INTO snapshots(id,job_id,created_at,status,trigger,stats,manifest_remote,manifest_json,error)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![snapshot.id, snapshot.job_id, ts(snapshot.created_at), snapshot.status.as_str(),
+                    snapshot.trigger.as_str(), serde_json::to_string(&snapshot.stats)?, snapshot.manifest_remote,
+                    json, snapshot.error],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -310,8 +385,14 @@ impl Db {
                 blake3=excluded.blake3, md5=excluded.md5, remote=excluded.remote,
                 snapshot_id=excluded.snapshot_id",
             params![
-                job_id, row.path, row.size as i64, row.mtime_ns, row.blake3,
-                row.md5, row.remote, row.snapshot_id
+                job_id,
+                row.path,
+                row.size as i64,
+                row.mtime_ns,
+                row.blake3,
+                row.md5,
+                row.remote,
+                row.snapshot_id
             ],
         )?;
         Ok(())
@@ -369,7 +450,12 @@ impl Db {
         Ok(())
     }
 
-    pub fn save_manifest(&self, id: &str, manifest_json: &str, manifest_remote: &str) -> Result<()> {
+    pub fn save_manifest(
+        &self,
+        id: &str,
+        manifest_json: &str,
+        manifest_remote: &str,
+    ) -> Result<()> {
         self.conn.lock().execute(
             "UPDATE snapshots SET manifest_json=?2, manifest_remote=?3 WHERE id=?1",
             params![id, manifest_json, manifest_remote],
@@ -453,14 +539,14 @@ impl Db {
     // ---------- upload sessions ----------
     pub fn save_upload_session(&self, s: &UploadSession) -> Result<()> {
         self.conn.lock().execute(
-            "INSERT INTO upload_sessions(job_id, path, size, mtime_ns, remote_path, upload_id, offset, data, created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+            "INSERT INTO upload_sessions(job_id, path, size, mtime_ns, remote_path, upload_id, offset, data, created_at, blake3)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(job_id, path) DO UPDATE SET size=excluded.size, mtime_ns=excluded.mtime_ns,
                 remote_path=excluded.remote_path, upload_id=excluded.upload_id,
-                offset=excluded.offset, data=excluded.data, created_at=excluded.created_at",
+                offset=excluded.offset, data=excluded.data, created_at=excluded.created_at, blake3=excluded.blake3",
             params![
                 s.job_id, s.path, s.size as i64, s.mtime_ns, s.remote_path, s.upload_id,
-                s.offset as i64, s.data.to_string(), ts(s.created_at),
+                s.offset as i64, s.data.to_string(), ts(s.created_at), s.blake3,
             ],
         )?;
         Ok(())
@@ -470,7 +556,7 @@ impl Db {
         let conn = self.conn.lock();
         Ok(conn
             .query_row(
-                "SELECT job_id, path, size, mtime_ns, remote_path, upload_id, offset, data, created_at
+                "SELECT job_id, path, size, mtime_ns, remote_path, upload_id, offset, data, created_at, blake3
                  FROM upload_sessions WHERE job_id=?1 AND path=?2",
                 params![job_id, path],
                 |row| {
@@ -485,6 +571,7 @@ impl Db {
                         offset: row.get::<_, i64>(6)? as u64,
                         data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
                         created_at: parse_ts(&row.get::<_, String>(8)?),
+                        blake3: row.get(9)?,
                     })
                 },
             )
@@ -500,9 +587,10 @@ impl Db {
     }
 
     pub fn clear_upload_sessions(&self, job_id: &str) -> Result<()> {
-        self.conn
-            .lock()
-            .execute("DELETE FROM upload_sessions WHERE job_id=?1", params![job_id])?;
+        self.conn.lock().execute(
+            "DELETE FROM upload_sessions WHERE job_id=?1",
+            params![job_id],
+        )?;
         Ok(())
     }
 
@@ -519,9 +607,210 @@ impl Db {
         Ok(self
             .conn
             .lock()
-            .query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| r.get(0))
+            .query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| {
+                r.get(0)
+            })
             .optional()?)
     }
+
+    pub fn device_id(&self) -> Result<String> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key,value) VALUES('device_id',?1)",
+            params![ulid::Ulid::new().to_string()],
+        )?;
+        Ok(
+            conn.query_row("SELECT value FROM meta WHERE key='device_id'", [], |r| {
+                r.get(0)
+            })?,
+        )
+    }
+
+    pub fn put_document<T: Serialize>(&self, kind: &str, id: &str, value: &T) -> Result<()> {
+        self.conn.lock().execute(
+            "INSERT INTO documents(kind,id,json) VALUES(?1,?2,?3)
+            ON CONFLICT(kind,id) DO UPDATE SET json=excluded.json",
+            params![kind, id, serde_json::to_string(value)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_document<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> Result<Option<T>> {
+        let json: Option<String> = self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT json FROM documents WHERE kind=?1 AND id=?2",
+                params![kind, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.map(|s| serde_json::from_str(&s).map_err(Into::into))
+            .transpose()
+    }
+
+    pub fn list_documents<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Result<Vec<T>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT json FROM documents WHERE kind=?1 ORDER BY id")?;
+        let rows = stmt.query_map(params![kind], |r| r.get::<_, String>(0))?;
+        rows.map(|r| serde_json::from_str(&r?).map_err(Into::into))
+            .collect()
+    }
+
+    pub fn delete_document(&self, kind: &str, id: &str) -> Result<()> {
+        self.conn.lock().execute(
+            "DELETE FROM documents WHERE kind=?1 AND id=?2",
+            params![kind, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn commit_document<T: Serialize>(
+        &self,
+        kind: &str,
+        id: &str,
+        value: &T,
+        remove_kind: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("INSERT INTO documents(kind,id,json) VALUES(?1,?2,?3) ON CONFLICT(kind,id) DO UPDATE SET json=excluded.json",
+            params![kind,id,serde_json::to_string(value)?])?;
+        tx.execute(
+            "DELETE FROM documents WHERE kind=?1 AND id=?2",
+            params![remove_kind, id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn put_run<T: Serialize>(
+        &self,
+        id: &str,
+        task_id: &str,
+        status: &str,
+        value: &T,
+    ) -> Result<()> {
+        self.conn.lock().execute(
+            "INSERT INTO runtime_runs(id,task_id,status,json) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(id) DO UPDATE SET status=excluded.status,json=excluded.json",
+            params![id, task_id, status, serde_json::to_string(value)?],
+        )?;
+        Ok(())
+    }
+
+    /// Commit a terminal result and its next schedule in the same transaction.
+    pub fn commit_run<T: Serialize>(
+        &self,
+        id: &str,
+        task_id: &str,
+        status: &str,
+        value: &T,
+        document: Option<(&str, serde_json::Value)>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO runtime_runs(id,task_id,status,json) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(id) DO UPDATE SET status=excluded.status,json=excluded.json",
+            params![id, task_id, status, serde_json::to_string(value)?],
+        )?;
+        if let Some((kind, document)) = document {
+            tx.execute(
+                "INSERT INTO documents(kind,id,json) VALUES(?1,?2,?3)
+                 ON CONFLICT(kind,id) DO UPDATE SET json=excluded.json",
+                params![kind, task_id, serde_json::to_string(&document)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_run<T: serde::de::DeserializeOwned>(&self, id: &str) -> Result<Option<T>> {
+        let json: Option<String> = self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT json FROM runtime_runs WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.map(|s| serde_json::from_str(&s).map_err(Into::into))
+            .transpose()
+    }
+
+    pub fn list_runs<T: serde::de::DeserializeOwned>(
+        &self,
+        task_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<T>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT json FROM runtime_runs WHERE (?1 IS NULL OR task_id=?1) ORDER BY rowid DESC LIMIT ?2")?;
+        let rows = stmt.query_map(params![task_id, limit.min(1000)], |r| r.get::<_, String>(0))?;
+        rows.map(|r| serde_json::from_str(&r?).map_err(Into::into))
+            .collect()
+    }
+
+    pub fn append_event(&self, run_id: &str, event: &mysync_core::Event) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO runtime_events(run_id,json) VALUES(?1,?2)",
+            params![run_id, serde_json::to_string(event)?],
+        )?;
+        conn.execute(
+            "DELETE FROM runtime_events WHERE seq<(SELECT MAX(seq)-10000 FROM runtime_events)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn running_runs<T: serde::de::DeserializeOwned>(
+        &self,
+        task_id: Option<&str>,
+    ) -> Result<Vec<T>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT json FROM runtime_runs WHERE status='running' AND (?1 IS NULL OR task_id=?1)",
+        )?;
+        let rows = stmt.query_map(params![task_id], |r| r.get::<_, String>(0))?;
+        rows.map(|r| serde_json::from_str(&r?).map_err(Into::into))
+            .collect()
+    }
+
+    pub fn events_after(&self, after: u64, limit: u32) -> Result<Vec<StoredEvent>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT seq,run_id,json FROM runtime_events WHERE seq>?1 ORDER BY seq LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![after.min(i64::MAX as u64) as i64, limit.min(1000)],
+            |r| {
+                let raw: String = r.get(2)?;
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, raw))
+            },
+        )?;
+        rows.map(|r| {
+            let (seq, run_id, json) = r?;
+            Ok(StoredEvent {
+                seq: seq as u64,
+                run_id,
+                event: serde_json::from_str(&json)?,
+            })
+        })
+        .collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredEvent {
+    pub seq: u64,
+    pub run_id: String,
+    pub event: mysync_core::Event,
 }
 
 fn map_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderAccount> {
@@ -545,6 +834,9 @@ fn map_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         provider_id: row.get(2)?,
         local_root: row.get::<_, String>(3)?.into(),
         remote_root: row.get(4)?,
+        repository: serde_json::from_str(&row.get::<_, String>(11)?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e))
+        })?,
         filter: serde_json::from_str::<FilterRules>(&row.get::<_, String>(5)?).unwrap_or_default(),
         schedule: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or(Schedule::Manual),
         policy: serde_json::from_str(&row.get::<_, String>(7)?)
@@ -582,6 +874,7 @@ mod tests {
             provider_id: "acc1".into(),
             local_root: "/tmp/docs".into(),
             remote_root: "/backup/docs".into(),
+            repository: None,
             filter: FilterRules::default(),
             schedule: Schedule::Interval { minutes: 60 },
             policy: BackupPolicy::default(),
@@ -625,5 +918,83 @@ mod tests {
         assert_eq!(db.load_entries("job1").unwrap()["a/b.txt"].size, 3);
         db.delete_entry("job1", "a/b.txt").unwrap();
         assert!(db.load_entries("job1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_schema_without_meta_is_migrated_without_losing_jobs() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("old.db");
+        let db = Db::open(&path).unwrap();
+        db.upsert_job(&sample_job()).unwrap();
+        db.conn.lock().execute_batch("DROP TABLE meta; DROP TABLE documents; DROP TABLE runtime_runs; DROP TABLE runtime_events;
+            ALTER TABLE jobs DROP COLUMN repository; ALTER TABLE upload_sessions DROP COLUMN blake3; PRAGMA user_version=1;").unwrap();
+        drop(db);
+        let migrated = Db::open(&path).unwrap();
+        assert_eq!(
+            migrated.get_job("job1").unwrap().unwrap().remote_root,
+            "/backup/docs"
+        );
+        assert!(migrated
+            .get_job("job1")
+            .unwrap()
+            .unwrap()
+            .repository
+            .is_none());
+        let device = migrated.device_id().unwrap();
+        drop(migrated);
+        assert_eq!(Db::open(&path).unwrap().device_id().unwrap(), device);
+    }
+
+    #[test]
+    fn newer_database_is_not_silently_downgraded() {
+        let db = Db::open_memory().unwrap();
+        db.conn
+            .lock()
+            .pragma_update(None, "user_version", 5)
+            .unwrap();
+        assert!(db.migrate().is_err());
+        assert_eq!(
+            db.conn
+                .lock()
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+    }
+
+    #[test]
+    fn run_result_and_schedule_commit_are_atomic() {
+        let db = Db::open_memory().unwrap();
+        db.put_run(
+            "run",
+            "task",
+            "running",
+            &serde_json::json!({"status": "running"}),
+        )
+        .unwrap();
+        db.conn
+            .lock()
+            .execute_batch(
+                "CREATE TRIGGER fail_schedule BEFORE INSERT ON documents WHEN NEW.kind='schedule'
+            BEGIN SELECT RAISE(ABORT, 'injected schedule failure'); END;",
+            )
+            .unwrap();
+        assert!(db
+            .commit_run(
+                "run",
+                "task",
+                "ok",
+                &serde_json::json!({"status": "ok"}),
+                Some(("schedule", serde_json::json!({"next": 1})))
+            )
+            .is_err());
+        assert_eq!(
+            db.get_run::<serde_json::Value>("run").unwrap().unwrap()["status"],
+            "running"
+        );
+        assert!(db
+            .get_document::<serde_json::Value>("schedule", "task")
+            .unwrap()
+            .is_none());
     }
 }

@@ -7,12 +7,15 @@ members = [
     "crates/mysync-engine",
     "crates/mysync-cli",
     "crates/mysync-ffi",
+    "crates/mysync-runtime",
+    "crates/mysync-sync",
+    "crates/mysync-hub",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "AGPL-3.0-or-later"
 repository = "https://example.invalid/my-sync"
 
@@ -21,6 +24,9 @@ mysync-core = { path = "crates/mysync-core" }
 mysync-index = { path = "crates/mysync-index" }
 mysync-providers = { path = "crates/mysync-providers" }
 mysync-engine = { path = "crates/mysync-engine" }
+mysync-runtime = { path = "crates/mysync-runtime" }
+mysync-sync = { path = "crates/mysync-sync" }
+mysync-hub = { path = "crates/mysync-hub" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -59,6 +65,9 @@ indicatif = "0.17"
 tempfile = "3"
 httpdate = "1"
 serde_yaml = "0.9"
+fs2 = "0.4"
+cap-std = "3"
+cap-fs-ext = "3"
 
 [profile.release]
 lto = "thin"

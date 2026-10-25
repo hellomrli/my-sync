@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MySync / Workbench</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/workbench.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <header><a class="wordmark" href="/">my<span>sync</span><sup> / CONTROL</sup></a><span class="pill">OPTIONAL BY DESIGN</span></header>
+    <main>
+      <section class="intro"><p class="eyebrow">ONE VIEW. YOUR DEVICES.</p><h1>各端执行，<br><em>一处掌握。</em></h1><p class="lede">文件在你的终端与网盘之间流动。工作台只传递任务与状态，不接收文件或网盘凭据。</p></section>
+      <section id="login" class="panel"><h2>连接工作台</h2><form id="login-form"><label for="admin-token">管理员令牌</label><div class="input-row"><input id="admin-token" type="password" required autocomplete="off" placeholder="读取服务端的 hub-admin.token"><button type="submit">连接 →</button></div><p class="muted">令牌仅保存在当前页面内存中；远程访问请使用 HTTPS。</p></form></section>
+      <div id="workspace" hidden>
+        <div class="section-head"><h2>执行节点 <span id="count">00</span></h2><div class="actions"><span id="updated" class="muted"></span><button id="refresh" class="secondary">刷新</button><button id="logout" class="secondary">断开</button></div></div>
+        <div id="devices" class="devices"></div>
+        <details class="panel enroll"><summary>+ 配对一个终端</summary><p class="muted">先在终端运行 mysync doctor 获取设备 ID。配对不会授予任务权限；还需在终端本地配置 allowlist。</p><form id="enroll-form" class="enroll-fields"><label>设备 ID<input name="id" required pattern="[0-9A-HJKMNP-TV-Z]{26}" placeholder="26 位设备 ULID"></label><label>终端名称<input name="name" required maxlength="60" placeholder="工作电脑 / 家庭服务器"></label><button>生成设备令牌</button></form><pre id="enrollment" hidden></pre></details>
+        <div class="section-head"><h2>命令记录</h2><span class="muted">持久化 · 不自动转派离线任务</span></div>
+        <div class="table-wrap"><table><thead><tr><th>时间</th><th>设备 / 任务</th><th>操作</th><th>状态</th><th>变更 / 冲突</th></tr></thead><tbody id="commands"></tbody></table></div>
+      </div>
+      <p id="message" role="status" aria-live="polite"></p>
+    </main>
+    <footer><span>MySync Workbench / protocol 01</span><span>NO FILE RELAY. NO SILENT FAILOVER.</span></footer>
+  </div>
+</body>
+</html>

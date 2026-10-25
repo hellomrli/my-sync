@@ -2,18 +2,22 @@ import { useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   api,
+  RunFailure,
   type Account,
   type DeviceSummary,
   type EngineEvent,
   type Job,
+  type RuntimeRun,
 } from "./api";
 import JobsView from "./views/JobsView";
 import ProvidersView from "./views/ProvidersView";
 import SettingsView from "./views/SettingsView";
 import JobDetail from "./views/JobDetail";
+import SyncView from "./views/SyncView";
 
 export interface Live {
   running: boolean;
+  run?: RuntimeRun;
   phase?: string;
   plan?: { uploads: number; updates: number; deletes: number; skips: number; bytes: number };
   index: number;
@@ -51,7 +55,7 @@ const EMPTY_LIVE: Live = {
 };
 
 export default function App() {
-  const [view, setView] = useState<"jobs" | "providers" | "settings">("jobs");
+  const [view, setView] = useState<"jobs" | "sync" | "providers" | "settings">("jobs");
   const [jobs, setJobs] = useState<Job[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [summary, setSummary] = useState<DeviceSummary | null>(null);
@@ -68,14 +72,25 @@ export default function App() {
 
   async function refresh() {
     try {
-      const [j, a, s] = await Promise.all([
+      const [j, a, s, runs] = await Promise.all([
         api.listJobs(),
         api.listAccounts(),
         api.deviceSummary(),
+        api.listRuns(),
       ]);
       setJobs(j);
       setAccounts(a);
       setSummary(s);
+      setLive(old => {
+        const next = { ...old };
+        const seen = new Set<string>();
+        for (const run of runs) {
+          if (seen.has(run.task_id)) continue;
+          seen.add(run.task_id);
+          next[run.task_id] = { ...(old[run.task_id] ?? EMPTY_LIVE), running: run.status === "running", run, error: run.error ?? undefined };
+        }
+        return next;
+      });
     } catch (e) {
       notify("err", String(e));
     } finally {
@@ -85,6 +100,8 @@ export default function App() {
 
   useEffect(() => {
     refresh();
+    const timer = window.setInterval(refresh, 5000);
+    return () => window.clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -102,7 +119,6 @@ export default function App() {
       setLive((prev) => applyEvent(prev, ev));
       if (ev.type === "job_finished" || ev.type === "job_failed") {
         refresh();
-        if (ev.type === "job_failed") notify("err", `任务失败：${ev.error}`);
       }
     });
     return () => {
@@ -116,10 +132,11 @@ export default function App() {
     notify("info", dryRun ? `试运行「${job.name}」` : `开始备份「${job.name}」`);
     try {
       const report = await api.runJob(job.id, dryRun, false);
-      if (report.failedFiles > 0) notify("err", `${report.failedFiles} 个文件失败：${report.summary}`);
+      if (report.status !== "ok") notify("err", `${report.status}：${report.summary}`);
       else notify("ok", dryRun ? `试运行完成：${report.summary}` : `完成：${report.summary}`);
     } catch (e) {
-      notify("err", `运行失败：${e}`);
+      if (e instanceof RunFailure && e.status === "cancelled") notify("info", "任务已取消");
+      else notify("err", `运行失败：${e}`);
     } finally {
       setLive((prev) => ({
         ...prev,
@@ -154,6 +171,7 @@ export default function App() {
             备份任务
             {jobs.filter((j) => live[j.id]?.running).length > 0 && <span className="dot" />}
           </NavItem>
+          <NavItem active={view === "sync"} onClick={() => setView("sync")} icon={<IconBackup />}>双向同步</NavItem>
           <NavItem active={view === "providers"} onClick={() => setView("providers")} icon={<IconCloud />}>
             网盘账户
             <span className="nav-count">{accounts.length}</span>
@@ -180,12 +198,12 @@ export default function App() {
         <header className="topbar">
           <div>
             <h1>
-              {view === "jobs" ? "备份任务" : view === "providers" ? "网盘账户" : "设置与帮助"}
+              {view === "jobs" ? "备份任务" : view === "sync" ? "端点同步" : view === "providers" ? "网盘账户" : "设置与帮助"}
             </h1>
             <p className="topbar-sub">
               {view === "jobs"
                 ? "版本化增量备份：本地删除不会误删网盘历史"
-                : view === "providers"
+                : view === "sync" ? "两端共同基线 · 冲突保留 · 中断重放" : view === "providers"
                   ? "四家首批网盘 + WebDAV 通用协议"
                   : "数据目录、接口状态与已知限制"}
             </p>
@@ -214,6 +232,8 @@ export default function App() {
               onChanged={refresh}
               notify={notify}
             />
+          ) : view === "sync" ? (
+            <SyncView accounts={accounts} notify={notify} />
           ) : view === "providers" ? (
             <ProvidersView accounts={accounts} onChanged={refresh} notify={notify} />
           ) : (

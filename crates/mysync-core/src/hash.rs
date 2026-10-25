@@ -64,11 +64,9 @@ pub async fn hash_file(
 ) -> Result<FileHashes> {
     let path = path.to_path_buf();
     let token = cancel.cloned();
-    tokio::task::spawn_blocking(move || {
-        hash_file_blocking(&path, want_md5, token.as_ref(), |_| {})
-    })
-    .await
-    .map_err(|e| Error::Other(format!("哈希线程崩溃: {e}")))?
+    tokio::task::spawn_blocking(move || hash_file_blocking(&path, want_md5, token.as_ref(), |_| {}))
+        .await
+        .map_err(|e| Error::Other(format!("哈希线程崩溃: {e}")))?
 }
 
 pub fn blake3_hex(bytes: &[u8]) -> String {

@@ -134,6 +134,36 @@ pub fn safe_relative(path: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+/// Do not silently rename files when crossing Windows/macOS/Linux boundaries.
+pub fn portable_relative(path: &str) -> Result<()> {
+    use unicode_normalization::UnicodeNormalization;
+    if safe_relative(path)? != path || path.nfc().collect::<String>() != path {
+        return Err(bad(format!("Noncanonical path: {path}")));
+    }
+    for part in path.split('/') {
+        let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+                && matches!(
+                    &stem[3..],
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                ));
+        if part.len() > 240
+            || part.ends_with(['.', ' '])
+            || part.starts_with(' ')
+            || part
+                .chars()
+                .any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+            || reserved
+        {
+            return Err(bad(format!(
+                "Name is not portable across terminals: {path}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 把非法字符替换掉，保证远端建目录不会失败（主要针对 Windows 文件名）。
 pub fn sanitize_component(name: &str) -> String {
     let mut out = String::with_capacity(name.len());

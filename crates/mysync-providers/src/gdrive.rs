@@ -55,11 +55,12 @@ const TOKEN_SKEW: Duration = Duration::from_secs(60);
 
 pub struct GdriveProvider {
     http: reqwest::Client,
+    credentials: crate::common::CredentialWriter,
     /// 账户配置的逻辑根目录 ID（`root` 表示「我的云端硬盘」）。
     root_id: String,
     client_id: Option<String>,
     client_secret: Option<String>,
-    refresh_token: Option<String>,
+    refresh_token: parking_lot::RwLock<Option<String>>,
     /// access_token 与过期时刻；刷新时用 tokio Mutex 串行化，避免并发刷新风暴。
     token: Mutex<TokenState>,
     /// 路径 → 目录 ID 缓存。
@@ -84,6 +85,7 @@ pub fn new(
     account: &ProviderAccount,
     secret: Secret,
     http: reqwest::Client,
+    credentials: crate::common::CredentialWriter,
 ) -> PResult<Arc<dyn StorageProvider>> {
     // 凭据按约定从 secret 读取；client_id / client_secret 额外兼容 UI 放在 extra 的写法。
     let read_secret = |key: &str| {
@@ -111,10 +113,11 @@ pub fn new(
 
     Ok(Arc::new(GdriveProvider {
         http,
+        credentials,
         root_id,
         client_id,
         client_secret,
-        refresh_token,
+        refresh_token: parking_lot::RwLock::new(refresh_token),
         token: Mutex::new(TokenState {
             access_token,
             expires_at: None,
@@ -146,7 +149,7 @@ impl GdriveProvider {
             }
         }
 
-        let refresh_token = self.refresh_token.as_deref().ok_or_else(|| {
+        let refresh_token = self.refresh_token.read().clone().ok_or_else(|| {
             ProviderError::AuthExpired(
                 "Google Drive access_token 已失效，且没有配置 refresh_token".into(),
             )
@@ -166,7 +169,7 @@ impl GdriveProvider {
             .form(&[
                 ("client_id", client_id),
                 ("client_secret", client_secret),
-                ("refresh_token", refresh_token),
+                ("refresh_token", refresh_token.as_str()),
                 ("grant_type", "refresh_token"),
             ])
             .send()
@@ -202,6 +205,14 @@ impl GdriveProvider {
             .saturating_sub(TOKEN_SKEW)
             .max(Duration::from_secs(30));
 
+        let rotated = value
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        self.credentials.save(&token, rotated)?;
+        if let Some(refresh) = rotated {
+            *self.refresh_token.write() = Some(refresh.into());
+        }
         state.access_token = Some(token.clone());
         state.expires_at = Some(Instant::now() + ttl);
         Ok(token)
@@ -938,6 +949,10 @@ impl StorageProvider for GdriveProvider {
         };
         task.observer.on_progress(offset, task.size);
 
+        task.observer
+            .on_checkpoint(&resume_state(&session_url, offset))
+            .map_err(UploadFailure::Failed)?;
+
         let mut bytes_sent: u64 = 0;
         while offset < task.size {
             // 每片之前检查取消
@@ -1007,6 +1022,9 @@ impl StorageProvider for GdriveProvider {
                     )));
                 }
                 task.observer.on_progress(offset, task.size);
+                task.observer
+                    .on_checkpoint(&resume_state(&session_url, offset))
+                    .map_err(UploadFailure::Failed)?;
                 continue;
             }
 

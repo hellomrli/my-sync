@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type AppInfo, type DeviceSummary, type Notify } from "../api";
+import HubSettings from "./HubSettings";
 
 export default function SettingsView(props: { summary: DeviceSummary | null; notify: Notify }) {
   const [info, setInfo] = useState<AppInfo | null>(null);
@@ -10,6 +11,7 @@ export default function SettingsView(props: { summary: DeviceSummary | null; not
 
   return (
     <div className="stack settings">
+      <HubSettings notify={props.notify} />
       <section className="panel">
         <h2>本机数据</h2>
         <div className="kv">

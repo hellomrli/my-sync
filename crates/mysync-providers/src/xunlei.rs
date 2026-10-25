@@ -55,6 +55,7 @@ struct TokenState {
 
 pub struct XunleiProvider {
     http: reqwest::Client,
+    credentials: crate::common::CredentialWriter,
     client_id: String,
     client_secret: String,
     /// 根目录 ID；空串 = 迅雷「我的云盘」根（根目录的 parent_id 就是空串）
@@ -70,12 +71,15 @@ pub fn new(
     account: &ProviderAccount,
     secret: Secret,
     http: reqwest::Client,
+    credentials: crate::common::CredentialWriter,
 ) -> PResult<Arc<dyn StorageProvider>> {
     let refresh = secret
         .get("refresh_token")
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| ProviderError::Unsupported("迅雷缺少 refresh_token，请重新抓取登录凭据".into()))?
+        .ok_or_else(|| {
+            ProviderError::Unsupported("迅雷缺少 refresh_token，请重新抓取登录凭据".into())
+        })?
         .to_string();
     let client_id = secret
         .get("client_id")
@@ -104,6 +108,7 @@ pub fn new(
 
     Ok(Arc::new(XunleiProvider {
         http,
+        credentials,
         client_id,
         client_secret,
         root_id,
@@ -206,7 +211,7 @@ impl XunleiProvider {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            tracing::warn!("迅雷 refresh token 刷新被拒：HTTP {} {}", status.as_u16(), text);
+            tracing::warn!("迅雷 refresh token 刷新被拒：HTTP {}", status.as_u16());
             return Err(ProviderError::AuthExpired("refresh token 失效".into()));
         }
         let value: Value = serde_json::from_str(&text)
@@ -218,14 +223,13 @@ impl XunleiProvider {
         let expires_in = ju64(&value, "expires_in");
         // expires_in 缺失时按 1 小时估算；真过期了 401 兜底会再刷一次
         let ttl = if expires_in == 0 { 3600 } else { expires_in };
+        self.credentials.save(&access, new_refresh.as_deref())?;
 
         {
             let mut state = self.tokens.lock();
             state.access = Some(access.clone());
             state.expires_at = Some(Instant::now() + Duration::from_secs(ttl));
             if let Some(rotated) = new_refresh {
-                // 迅雷会轮换 refresh token；适配器拿不到 SecretStore，
-                // 只能在本次进程内记住，重启后若旧 token 失效需用户重新抓取。
                 state.refresh = rotated;
             }
         }
@@ -456,7 +460,11 @@ impl XunleiProvider {
     /// 删除一个 ID（幂等：404 视为已删）。
     async fn delete_id(&self, id: &str, path: &str) -> PResult<()> {
         let resp = self
-            .api(Method::DELETE, format!("{API_BASE}/files/{}", enc(id)), None)
+            .api(
+                Method::DELETE,
+                format!("{API_BASE}/files/{}", enc(id)),
+                None,
+            )
             .await?;
         let status = resp.status();
         if status.is_success() || status == StatusCode::NOT_FOUND {
@@ -623,10 +631,7 @@ fn cancelled_upload() -> UploadFailure {
 }
 
 /// 上传 PUT 的状态码检查：统一走 common 的状态码映射（401→AuthExpired 等）。
-async fn finish_upload(
-    resp: reqwest::Response,
-    path: &str,
-) -> Result<(), UploadFailure> {
+async fn finish_upload(resp: reqwest::Response, path: &str) -> Result<(), UploadFailure> {
     let status = resp.status();
     if status.is_success() {
         return Ok(());
@@ -728,9 +733,7 @@ impl StorageProvider for XunleiProvider {
                 self.cache_put(&want, &existing.id);
                 return Ok(());
             }
-            return Err(ProviderError::Conflict(format!(
-                "{want} 已存在且不是目录"
-            )));
+            return Err(ProviderError::Conflict(format!("{want} 已存在且不是目录")));
         }
         self.create_folder(&parent_id, &name, &want).await?;
         Ok(())
@@ -740,9 +743,7 @@ impl StorageProvider for XunleiProvider {
         let want = remote_path(path)?;
         if want == "/" {
             // 保护：绝不把「删除根」当成清空网盘
-            return Err(ProviderError::Unsupported(
-                "拒绝删除迅雷云盘根目录".into(),
-            ));
+            return Err(ProviderError::Unsupported("拒绝删除迅雷云盘根目录".into()));
         }
         let Some(entry) = self.lookup(&want).await? else {
             // 契约要求幂等：已经不存在就当成功
@@ -819,8 +820,7 @@ impl StorageProvider for XunleiProvider {
         if task.cancel.is_cancelled() {
             return Err(UploadFailure::Failed(ProviderError::Cancelled));
         }
-        let want = remote_path(task.remote_path)
-            .map_err(UploadFailure::Failed)?;
+        let want = remote_path(task.remote_path).map_err(UploadFailure::Failed)?;
         let name = name_remote(&want).to_string();
         if name.is_empty() {
             return Err(UploadFailure::Failed(ProviderError::Unsupported(
@@ -861,7 +861,12 @@ impl StorageProvider for XunleiProvider {
             "upload_type": "UPLOAD_TYPE_RESUMABLE",
         });
         let created = self
-            .json_call(Method::POST, format!("{API_BASE}/files"), Some(create), &want)
+            .json_call(
+                Method::POST,
+                format!("{API_BASE}/files"),
+                Some(create),
+                &want,
+            )
             .await
             .map_err(UploadFailure::Failed)?;
         let file_id = extract_id(&created);
@@ -941,7 +946,9 @@ impl StorageProvider for XunleiProvider {
             .await?
             .ok_or_else(|| ProviderError::NotFound(want.clone()))?;
         if file.is_dir() {
-            return Err(ProviderError::Unsupported(format!("{want} 是目录，不能下载")));
+            return Err(ProviderError::Unsupported(format!(
+                "{want} 是目录，不能下载"
+            )));
         }
 
         // 1) 详情拿 web_content_link
@@ -954,12 +961,7 @@ impl StorageProvider for XunleiProvider {
         })?;
 
         // 2) 直链自带签名，**不能**再带 Authorization，否则预签名校验会失败
-        let resp = self
-            .http
-            .get(link.as_str())
-            .send()
-            .await
-            .map_err(net_err)?;
+        let resp = self.http.get(link.as_str()).send().await.map_err(net_err)?;
         let status = resp.status();
         if status == StatusCode::NOT_FOUND {
             // 直链有过期时间，过期后通常就是 404
@@ -972,7 +974,10 @@ impl StorageProvider for XunleiProvider {
             return Err(http_status_error(status.as_u16(), &want, &body));
         }
 
-        let total = resp.content_length().filter(|n| *n > 0).unwrap_or(file.size);
+        let total = resp
+            .content_length()
+            .filter(|n| *n > 0)
+            .unwrap_or(file.size);
         if let Some(parent_dir) = dest.parent() {
             tokio::fs::create_dir_all(parent_dir)
                 .await

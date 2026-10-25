@@ -7,11 +7,13 @@ pub mod common;
 pub mod gdrive;
 pub mod mock;
 pub mod quark;
-pub mod wopan;
 pub mod webdav;
+pub mod wopan;
 pub mod xunlei;
 
-use mysync_core::{PResult, ProviderAccount, ProviderKind, ProviderError, Secret, SecretStore, StorageProvider};
+use mysync_core::{
+    PResult, ProviderAccount, ProviderError, ProviderKind, Secret, SecretStore, StorageProvider,
+};
 use std::sync::Arc;
 
 pub struct ProviderDeps {
@@ -29,21 +31,22 @@ impl ProviderDeps {
 }
 
 /// 统一构造：读凭据 → 分发到具体适配器。
-pub fn build(
-    account: &ProviderAccount,
-    deps: &ProviderDeps,
-) -> PResult<Arc<dyn StorageProvider>> {
+pub fn build(account: &ProviderAccount, deps: &ProviderDeps) -> PResult<Arc<dyn StorageProvider>> {
     let secret = deps
         .secrets
         .get(&account.id)
         .map_err(|e| ProviderError::Local(format!("读取凭据失败: {e}")))?
         .unwrap_or_default();
+    let credentials = || common::CredentialWriter {
+        account_id: account.id.clone(),
+        store: deps.secrets.clone(),
+    };
     match account.kind {
         ProviderKind::Webdav => webdav::new(account, secret, deps.http.clone()),
         ProviderKind::Quark => quark::new(account, secret, deps.http.clone()),
-        ProviderKind::Xunlei => xunlei::new(account, secret, deps.http.clone()),
-        ProviderKind::Wopan => wopan::new(account, secret, deps.http.clone()),
-        ProviderKind::GoogleDrive => gdrive::new(account, secret, deps.http.clone()),
+        ProviderKind::Xunlei => xunlei::new(account, secret, deps.http.clone(), credentials()),
+        ProviderKind::Wopan => wopan::new(account, secret, deps.http.clone(), credentials()),
+        ProviderKind::GoogleDrive => gdrive::new(account, secret, deps.http.clone(), credentials()),
     }
 }
 
@@ -139,8 +142,22 @@ pub fn credential_fields(kind: ProviderKind) -> Vec<FieldSpec> {
     };
     match kind {
         Webdav => vec![
-            f("username", "用户名", false, true, "you@example.com", "WebDAV 账号"),
-            f("password", "密码 / 应用密码", true, true, "", "建议使用应用专用密码"),
+            f(
+                "username",
+                "用户名",
+                false,
+                true,
+                "you@example.com",
+                "WebDAV 账号",
+            ),
+            f(
+                "password",
+                "密码 / 应用密码",
+                true,
+                true,
+                "",
+                "建议使用应用专用密码",
+            ),
         ],
         Quark => vec![f(
             "cookie",
@@ -151,19 +168,82 @@ pub fn credential_fields(kind: ProviderKind) -> Vec<FieldSpec> {
             "浏览器登录 pan.quark.cn 后，从开发者工具复制请求头里的完整 Cookie",
         )],
         Xunlei => vec![
-            f("refresh_token", "Refresh Token", true, true, "", "抓包 xluser-ssl.xunlei.com/v1/auth/token 的返回"),
-            f("client_id", "Client ID", false, true, "", "与上面的 Client Secret 配套"),
-            f("client_secret", "Client Secret", true, true, "", "来自同一份抓包数据"),
+            f(
+                "refresh_token",
+                "Refresh Token",
+                true,
+                true,
+                "",
+                "抓包 xluser-ssl.xunlei.com/v1/auth/token 的返回",
+            ),
+            f(
+                "client_id",
+                "Client ID",
+                false,
+                true,
+                "",
+                "与上面的 Client Secret 配套",
+            ),
+            f(
+                "client_secret",
+                "Client Secret",
+                true,
+                true,
+                "",
+                "来自同一份抓包数据",
+            ),
         ],
         Wopan => vec![
-            f("access_token", "Access Token", true, true, "", "联通云盘令牌工具生成"),
-            f("refresh_token", "Refresh Token", true, false, "", "可留空，过期后需重新获取"),
+            f(
+                "access_token",
+                "Access Token",
+                true,
+                true,
+                "",
+                "联通云盘令牌工具生成",
+            ),
+            f(
+                "refresh_token",
+                "Refresh Token",
+                true,
+                false,
+                "",
+                "可留空，过期后需重新获取",
+            ),
         ],
         GoogleDrive => vec![
-            f("client_id", "OAuth Client ID", false, true, "xxx.apps.googleusercontent.com", "Google Cloud 控制台创建「桌面应用」类型凭据"),
-            f("client_secret", "OAuth Client Secret", true, true, "", "同上"),
-            f("access_token", "Access Token", true, true, "ya29...", "由 OAuth 登录流程写入；也可先手动粘贴"),
-            f("refresh_token", "Refresh Token", true, false, "1//...", "用于自动续期，强烈建议填写"),
+            f(
+                "client_id",
+                "OAuth Client ID",
+                false,
+                true,
+                "xxx.apps.googleusercontent.com",
+                "Google Cloud 控制台创建「桌面应用」类型凭据",
+            ),
+            f(
+                "client_secret",
+                "OAuth Client Secret",
+                true,
+                true,
+                "",
+                "同上",
+            ),
+            f(
+                "access_token",
+                "Access Token",
+                true,
+                true,
+                "ya29...",
+                "由 OAuth 登录流程写入；也可先手动粘贴",
+            ),
+            f(
+                "refresh_token",
+                "Refresh Token",
+                true,
+                false,
+                "1//...",
+                "用于自动续期，强烈建议填写",
+            ),
         ],
     }
 }
@@ -205,11 +285,32 @@ pub fn extra_fields(kind: ProviderKind) -> Vec<FieldSpec> {
         )],
         Wopan => vec![
             f("family_id", "家庭云 ID", false, false, "", "留空 = 个人云"),
-            f("root_folder_id", "根目录 ID", false, false, "0", "0 = 个人云根目录"),
+            f(
+                "root_folder_id",
+                "根目录 ID",
+                false,
+                false,
+                "0",
+                "0 = 个人云根目录",
+            ),
         ],
         GoogleDrive => vec![
-            f("root_folder_id", "根文件夹 ID", false, false, "root", "root = 我的云端硬盘根目录"),
-            f("client_id", "OAuth Client ID", false, true, "", "没有填写凭据字段时在这里填"),
+            f(
+                "root_folder_id",
+                "根文件夹 ID",
+                false,
+                false,
+                "root",
+                "root = 我的云端硬盘根目录",
+            ),
+            f(
+                "client_id",
+                "OAuth Client ID",
+                false,
+                true,
+                "",
+                "没有填写凭据字段时在这里填",
+            ),
         ],
     }
 }
@@ -230,7 +331,11 @@ pub fn validate_credentials(account: &ProviderAccount, secret: &Secret) -> Resul
             .map(|s| !s.is_empty())
             .unwrap_or(false);
         let in_endpoint = field.key == "endpoint"
-            && account.endpoint.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+            && account
+                .endpoint
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
         if field.required && !in_extra && !in_endpoint {
             missing.push(field.label.to_string());
         }

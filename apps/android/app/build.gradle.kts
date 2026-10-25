@@ -4,6 +4,14 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val supportedAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+val nativeAbis = providers.gradleProperty("mysyncAbis")
+    .map { value -> value.split(',').map(String::trim).distinct() }
+    .getOrElse(supportedAbis)
+require(nativeAbis.isNotEmpty() && nativeAbis.all { it in supportedAbis }) {
+    "mysyncAbis must contain supported, comma-separated ABIs: $supportedAbis"
+}
+
 android {
     namespace = "app.mysync"
     compileSdk = 35
@@ -17,7 +25,7 @@ android {
 
         ndk {
             // 与 cargo-ndk 产出的 ABI 保持一致
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            abiFilters += nativeAbis
         }
     }
 
@@ -43,6 +51,17 @@ android {
         }
     }
 }
+
+val verifyNativeLibraries by tasks.registering {
+    doLast {
+        val missing = nativeAbis.filter { !file("src/main/jniLibs/$it/libmysync_ffi.so").isFile }
+        check(missing.isEmpty()) {
+            "Missing MySync JNI libraries for $missing. Build them with cargo-ndk first, " +
+                "or select only built ABIs with -PmysyncAbis=arm64-v8a."
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(verifyNativeLibraries) }
 
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))

@@ -45,8 +45,15 @@ fn build_set(patterns: &[String]) -> Result<GlobSet> {
         .map_err(|e| EngineError::Other(format!("过滤规则编译失败: {e}")))
 }
 
+pub fn validate_filter(rules: &FilterRules) -> Result<()> {
+    build_set(&rules.excludes)?;
+    build_set(&rules.includes)?;
+    Ok(())
+}
+
 fn is_hidden(rel: &str) -> bool {
-    rel.split('/').any(|c| c.starts_with('.') && c != "." && c != "..")
+    rel.split('/')
+        .any(|c| c.starts_with('.') && c != "." && c != "..")
 }
 
 pub fn scan(root: &Path, rules: &FilterRules, cancel: &CancellationToken) -> Result<ScanResult> {
@@ -61,7 +68,7 @@ pub fn scan(root: &Path, rules: &FilterRules, cancel: &CancellationToken) -> Res
     let has_includes = !rules.includes.is_empty();
 
     let root_owned = root.to_path_buf();
-    let mut walker = WalkDir::new(root)
+    let walker = WalkDir::new(root)
         .follow_links(rules.follow_symlinks)
         .into_iter()
         // 目录级剪枝：命中的目录整棵跳过，避免白扫
@@ -84,11 +91,9 @@ pub fn scan(root: &Path, rules: &FilterRules, cancel: &CancellationToken) -> Res
         });
 
     let mut out = ScanResult::default();
-    let mut seen: u64 = 0;
 
-    while let Some(next) = walker.next() {
-        seen += 1;
-        if seen % 256 == 0 && cancel.is_cancelled() {
+    for next in walker {
+        if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
         let entry = match next {
@@ -117,6 +122,10 @@ pub fn scan(root: &Path, rules: &FilterRules, cancel: &CancellationToken) -> Res
                 continue;
             }
         };
+        if let Err(error) = path::portable_relative(&rel) {
+            out.errors.push(error.to_string());
+            continue;
+        }
 
         if entry.file_type().is_dir() {
             out.dirs.push(rel);

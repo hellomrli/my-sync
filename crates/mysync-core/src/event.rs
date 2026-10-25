@@ -29,6 +29,7 @@ impl Phase {
 #[serde(rename_all = "snake_case")]
 pub enum FileStatus {
     Uploaded,
+    Restored,
     Skipped,
     Retired,
     Deleted,

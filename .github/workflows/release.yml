@@ -17,6 +17,18 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  tests:
+    name: Release acceptance gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+      - run: cargo build --locked -p mysync-cli -p mysync-ffi
+      - run: python3 tools/webdav_smoke.py
+      - run: python3 tools/ffi_smoke.py
+
   cli:
     name: CLI · ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -133,7 +145,7 @@ jobs:
           if [ ! -x "$SDKM" ]; then SDKM="$(command -v sdkmanager)"; fi
           echo "sdkmanager: $SDKM"
           yes | "$SDKM" --licenses > /dev/null 2>&1 || true
-          yes | "$SDKM" --install "platforms;android-35" "build-tools;35.0.0" "ndk;26.1.10909125" > /dev/null
+          "$SDKM" --install "platforms;android-35" "build-tools;34.0.0" "ndk;26.1.10909125"
           echo "ANDROID_NDK_HOME=$SDK/ndk/26.1.10909125" >> "$GITHUB_ENV"
           test -d "$SDK/ndk/26.1.10909125"
       - uses: dtolnay/rust-toolchain@stable
@@ -144,16 +156,16 @@ jobs:
         run: cargo install cargo-ndk --locked
       - name: 编译 Rust 核心
         run: |
-          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+          cargo ndk --platform 26 -t arm64-v8a -t armeabi-v7a -t x86_64 \
             -o apps/android/app/src/main/jniLibs \
-            build --release -p mysync-ffi
+            build --release --locked -p mysync-ffi
           ls -la apps/android/app/src/main/jniLibs/*/
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
       - name: 构建 APK
         working-directory: apps/android
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
@@ -162,7 +174,7 @@ jobs:
 
   release:
     name: 发布 Release
-    needs: [cli, desktop, android]
+    needs: [tests, cli, desktop, android]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4

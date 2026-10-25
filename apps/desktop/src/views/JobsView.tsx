@@ -4,6 +4,7 @@ import {
   api,
   formatBytes,
   relTime,
+  runStatusLabel,
   type Account,
   type CreateJobInput,
   type DeviceSummary,
@@ -13,6 +14,7 @@ import {
 } from "../api";
 import type { Live } from "../App";
 import { Badge, Empty, Field, Modal, Progress } from "../components/ui";
+import RepositoryImport from "./RepositoryImport";
 
 interface Props {
   jobs: Job[];
@@ -28,6 +30,7 @@ interface Props {
 
 export default function JobsView(props: Props) {
   const [creating, setCreating] = useState(false);
+  const [importing, setImporting] = useState(false);
 
   return (
     <div className="stack">
@@ -53,6 +56,7 @@ export default function JobsView(props: Props) {
       <div className="section-head">
         <h2>任务列表</h2>
         <div className="section-actions">
+          <button className="btn btn-ghost" onClick={() => setImporting(true)}>从网盘导入历史</button>
           <button className="btn btn-primary" onClick={() => setCreating(true)}>
             ＋ 新建任务
           </button>
@@ -100,6 +104,7 @@ export default function JobsView(props: Props) {
           notify={props.notify}
         />
       )}
+      {importing && <RepositoryImport accounts={props.accounts} notify={props.notify} onClose={() => setImporting(false)} onImported={() => { setImporting(false); props.onChanged(); }} />}
     </div>
   );
 }
@@ -113,6 +118,7 @@ function JobCard(props: {
 }) {
   const { job, live } = props;
   const running = live?.running ?? false;
+  const status = live?.run?.status ?? job.lastSnapshot?.status;
   const pct =
     live && live.total > 0
       ? ((live.index - 1 + (live.size ? Math.min(1, live.sent / live.size) : 0)) / live.total) * 100
@@ -126,9 +132,13 @@ function JobCard(props: {
         </div>
         {running ? (
           <Badge tone="info">运行中</Badge>
-        ) : !job.localExists ? (
+        ) : job.readOnly ? <Badge tone="info">只读历史</Badge> : !job.localExists ? (
           <Badge tone="err">目录丢失</Badge>
-        ) : job.lastSnapshot?.status === "failed" ? (
+        ) : status === "cancelled" ? (
+          <Badge tone="muted">已取消</Badge>
+        ) : status === "interrupted" ? (
+          <Badge tone="warn">执行中断</Badge>
+        ) : status === "failed" ? (
           <Badge tone="warn">上次有失败</Badge>
         ) : job.lastSnapshot ? (
           <Badge tone="ok">已保护</Badge>
@@ -177,6 +187,9 @@ function JobCard(props: {
       ) : (
         <div className="job-last muted">尚未执行过备份</div>
       )}
+      {!running && live?.run && <p className={status === "failed" || status === "interrupted" ? "error-text" : "muted"}>
+        最近{live.run.kind === "restore" ? "恢复" : "运行"}：{runStatusLabel(live.run.status)}{live.run.error ? ` · ${live.run.error}` : ""}
+      </p>}
 
       <footer className="job-card-foot">
         {running ? (
@@ -187,12 +200,12 @@ function JobCard(props: {
           <button
             className="btn btn-primary"
             onClick={() => props.onRun(job)}
-            disabled={!job.localExists}
+            disabled={!job.localExists || job.readOnly}
           >
             立即备份
           </button>
         )}
-        <button className="btn btn-ghost" onClick={() => props.onRun(job, true)} disabled={running}>
+        <button className="btn btn-ghost" onClick={() => props.onRun(job, true)} disabled={running || job.readOnly}>
           试运行
         </button>
         <button className="btn btn-ghost" onClick={() => props.onDetail(job.id)}>

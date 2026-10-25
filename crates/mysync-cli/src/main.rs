@@ -1,22 +1,22 @@
 //! mysync 命令行：不依赖 UI 即可完成配置、备份、恢复与守护调度。
 
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Duration, Utc};
 use clap::{Args, Parser, Subcommand};
-use mysync_core::{
-    path as core_path, util, BackupPolicy, DeleteMode, Event, EventSink, FilterRules, Job,
-    ProviderAccount, ProviderKind, Schedule, Trigger,
-};
-use mysync_engine::{engine::ProviderFactory, restore, BackupEngine, RestoreOptions, RunOptions};
-use mysync_index::Db;
-use mysync_providers::{credential_fields, extra_fields, ProviderDeps};
+use mysync_core::{util, Event, EventSink, ProviderKind, Trigger};
+use mysync_engine::{restore, RestoreOptions, RunOptions};
+use mysync_providers::{credential_fields, extra_fields};
+use mysync_runtime::{AddAccountInput, CreateJobInput, Runtime};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
-#[command(name = "mysync", version, about = "多端网盘备份：版本化快照 · 断点续传 · 可回溯恢复")]
+#[command(
+    name = "mysync",
+    version,
+    about = "多端网盘备份：版本化快照 · 断点续传 · 可回溯恢复"
+)]
 struct Cli {
     /// 数据目录（默认 ~/.local/share/mysync 或 MYSYNC_HOME）
     #[arg(long, global = true)]
@@ -45,6 +45,26 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SnapshotCmd,
     },
+    /// 两端同步（本地/网盘/网盘到网盘）
+    Sync {
+        #[command(subcommand)]
+        cmd: SyncCmd,
+    },
+    /// 发现及只读导入远端备份仓库
+    Repository {
+        #[command(subcommand)]
+        cmd: RepositoryCmd,
+    },
+    /// 可选控制中枢与工作台（不传输文件）
+    Hub {
+        #[command(subcommand)]
+        cmd: HubCmd,
+    },
+    /// 授权当前终端接受中枢命令
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
+    },
     /// 常驻调度
     Daemon {
         /// 只跑一轮（到期的任务）然后退出
@@ -67,6 +87,110 @@ enum ProviderCmd {
     Test { id: String },
     /// 查看某类网盘需要填哪些字段
     Schema { kind: String },
+    /// 创建同步端点目录（不启动任何任务）
+    Mkdir { id: String, path: String },
+}
+
+#[derive(Subcommand)]
+enum SyncCmd {
+    Add {
+        #[arg(long)]
+        name: String,
+        /// local:/absolute/path 或 cloud:ACCOUNT_ID:/folder
+        #[arg(long)]
+        left: String,
+        #[arg(long)]
+        right: String,
+        /// 加入其它终端已建立的数据集 ID
+        #[arg(long)]
+        dataset: Option<String>,
+        #[arg(long, default_value = "bidirectional")]
+        mode: String,
+        #[arg(long, default_value = "manual")]
+        schedule: String,
+        /// 弱接口必须保证运行时无其它客户端/终端写入
+        #[arg(long)]
+        exclusive_access: bool,
+    },
+    List,
+    Run {
+        id: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Status {
+        id: String,
+    },
+    Remove {
+        id: String,
+    },
+    /// 将未完成日志和暂存内容保留到 recovery 后，允许重新规划
+    Replan {
+        id: String,
+        #[arg(long)]
+        preserve_and_replan: bool,
+    },
+    /// 查看云端数据集 ID 和写锁（side: left 或 right）
+    Inspect {
+        id: String,
+        #[arg(long, default_value = "right")]
+        side: String,
+    },
+    /// 只有已停止旧执行节点才能解除崩溃遗留锁
+    Unlock {
+        id: String,
+        #[arg(long, default_value = "right")]
+        side: String,
+        #[arg(long)]
+        writer_id: String,
+        #[arg(long)]
+        fenced: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RepositoryCmd {
+    Discover {
+        account: String,
+        #[arg(long, default_value = "/")]
+        root: String,
+    },
+    Import {
+        account: String,
+        #[arg(long)]
+        root: String,
+        #[arg(long)]
+        to: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum HubCmd {
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: std::net::SocketAddr,
+        #[arg(long)]
+        admin_token_file: Option<PathBuf>,
+        /// 非回环监听必须置于 HTTPS 反向代理/安全专网之后
+        #[arg(long)]
+        behind_tls_proxy: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    Configure {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        token_file: PathBuf,
+        #[arg(long = "allow")]
+        allowed_tasks: Vec<String>,
+        #[arg(long)]
+        allow_insecure_http: bool,
+    },
+    Run,
+    Status,
 }
 
 #[derive(Args)]
@@ -92,7 +216,9 @@ enum JobCmd {
     /// 新建备份任务
     Add(JobAdd),
     List,
-    Remove { id: String },
+    Remove {
+        id: String,
+    },
     /// 立即执行
     Run {
         id: String,
@@ -150,9 +276,13 @@ struct JobAdd {
 
 #[derive(Subcommand)]
 enum SnapshotCmd {
-    List { job: String },
+    List {
+        job: String,
+    },
     /// 打印某快照的清单摘要
-    Show { snapshot: String },
+    Show {
+        snapshot: String,
+    },
 }
 
 // ---------------- 进度输出 ----------------
@@ -233,7 +363,9 @@ impl EventSink for CliSink {
                 }
             }
             Event::Pruned {
-                snapshots, versions, ..
+                snapshots,
+                versions,
+                ..
             } => {
                 if !self.quiet && (snapshots > 0 || versions > 0) {
                     println!("清理：{snapshots} 个旧快照，{versions} 组旧版本");
@@ -253,10 +385,8 @@ impl EventSink for CliSink {
                 }
                 eprintln!("任务失败：{error}");
             }
-            Event::Log { level, message, .. } => {
-                if !self.quiet && level != "debug" {
-                    eprintln!("[{level}] {message}");
-                }
+            Event::Log { level, message, .. } if !self.quiet && level != "debug" => {
+                eprintln!("[{level}] {message}");
             }
             _ => {}
         }
@@ -267,44 +397,25 @@ fn shorten(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
     } else {
-        format!("…{}", s.chars().rev().take(n - 1).collect::<String>().chars().rev().collect::<String>())
+        format!(
+            "…{}",
+            s.chars()
+                .rev()
+                .take(n - 1)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>()
+        )
     }
 }
 
 // ---------------- 组装 ----------------
 
-struct Ctx {
-    paths: mysync_core::config::AppPaths,
-    db: Arc<Db>,
-    secrets: Arc<dyn mysync_core::SecretStore>,
-    engine: BackupEngine,
-}
+type Ctx = Runtime;
 
 fn build_ctx(data_dir: Option<PathBuf>) -> Result<Ctx> {
-    let paths = mysync_core::config::AppPaths::resolve(data_dir)?;
-    paths.ensure()?;
-    let cfg = mysync_core::config::AppConfig::load(&paths.config_path())?;
-    let db = Arc::new(Db::open(&paths.db_path()).context("打开数据库失败")?);
-    let store = mysync_core::secret::FileSecretStore::open(paths.secrets_path())?;
-    let secrets: Arc<dyn mysync_core::SecretStore> = Arc::new(store);
-
-    let deps = Arc::new(ProviderDeps::new(secrets.clone()));
-    let factory: ProviderFactory = Arc::new(move |acc: &ProviderAccount| {
-        mysync_providers::build(acc, &deps)
-    });
-    let engine = BackupEngine::new(
-        db.clone(),
-        secrets.clone(),
-        factory,
-        paths.data_dir.clone(),
-    );
-    let _ = cfg;
-    Ok(Ctx {
-        paths,
-        db,
-        secrets,
-        engine,
-    })
+    Ok(Runtime::open(data_dir)?)
 }
 
 fn parse_kv(items: &[String]) -> Result<Vec<(String, String)>> {
@@ -316,10 +427,6 @@ fn parse_kv(items: &[String]) -> Result<Vec<(String, String)>> {
         out.push((k.trim().to_string(), v.to_string()));
     }
     Ok(out)
-}
-
-fn parse_schedule(s: &str) -> Result<Schedule> {
-    Schedule::parse(s).map_err(|e| anyhow::anyhow!(e))
 }
 
 fn parse_kind(s: &str) -> Result<ProviderKind> {
@@ -351,6 +458,10 @@ async fn main() -> Result<()> {
         Cmd::Provider { cmd } => provider_cmd(build_ctx(cli.data_dir)?, cmd).await?,
         Cmd::Job { cmd } => job_cmd(build_ctx(cli.data_dir)?, cmd).await?,
         Cmd::Snapshot { cmd } => snapshot_cmd(build_ctx(cli.data_dir)?, cmd)?,
+        Cmd::Sync { cmd } => sync_cmd(build_ctx(cli.data_dir)?, cmd).await?,
+        Cmd::Repository { cmd } => repository_cmd(build_ctx(cli.data_dir)?, cmd).await?,
+        Cmd::Hub { cmd } => hub_cmd(build_ctx(cli.data_dir)?, cmd).await?,
+        Cmd::Agent { cmd } => agent_cmd(build_ctx(cli.data_dir)?, cmd).await?,
         Cmd::Daemon { once } => daemon(cli.data_dir, once).await?,
         Cmd::Doctor => doctor(build_ctx(cli.data_dir)?)?,
     }
@@ -359,6 +470,12 @@ async fn main() -> Result<()> {
 
 async fn provider_cmd(ctx: Ctx, cmd: ProviderCmd) -> Result<()> {
     match cmd {
+        ProviderCmd::Mkdir { id, path } => {
+            let path = mysync_core::path::normalize_remote(&path)?;
+            let (_lock, provider) = ctx.provider(&id)?;
+            provider.ensure_dir(&path).await?;
+            println!("目录已就绪：{path}");
+        }
         ProviderCmd::Schema { kind } => {
             let kind = parse_kind(&kind)?;
             println!("{}（{}）", kind.display_name(), kind.maturity().label());
@@ -369,38 +486,38 @@ async fn provider_cmd(ctx: Ctx, cmd: ProviderCmd) -> Result<()> {
                     f.key,
                     f.label,
                     if f.required { " *必填" } else { "" },
-                    if f.help.is_empty() { String::new() } else { format!("  // {}", f.help) }
+                    if f.help.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  // {}", f.help)
+                    }
                 );
             }
             println!("\n其它字段：");
             for f in extra_fields(kind) {
-                let flag = if f.key == "endpoint" { "--endpoint" } else { "--extra" };
+                let flag = if f.key == "endpoint" {
+                    "--endpoint"
+                } else {
+                    "--extra"
+                };
                 println!("  {flag} {}=<{}>  // {}", f.key, f.label, f.help);
             }
         }
         ProviderCmd::Add(a) => {
             let kind = parse_kind(&a.kind)?;
-            let mut account = ProviderAccount::new(kind, a.label.clone());
-            account.endpoint = a.endpoint.clone();
-            let mut extra = serde_json::Map::new();
-            for (k, v) in parse_kv(&a.extras)? {
-                extra.insert(k, serde_json::Value::String(v));
-            }
-            account.extra = serde_json::Value::Object(extra);
-            for (k, v) in parse_kv(&a.secrets)? {
-                let mut secret = ctx
-                    .secrets
-                    .get(&account.id)?
-                    .unwrap_or_default();
-                secret.set(k, v);
-                ctx.secrets.set(&account.id, &secret)?;
-            }
-            let secret = ctx.secrets.get(&account.id)?.unwrap_or_default();
-            if let Err(missing) = mysync_providers::validate_credentials(&account, &secret) {
-                eprintln!("警告：以下必填项为空 —— {}", missing.join("、"));
-            }
-            ctx.db.upsert_account(&account)?;
-            println!("已添加 {}（{}），账户 ID：{}", account.label, kind.display_name(), account.id);
+            let account = ctx.add_account(AddAccountInput {
+                kind: a.kind,
+                label: a.label,
+                endpoint: a.endpoint,
+                secrets: parse_kv(&a.secrets)?.into_iter().collect(),
+                extras: parse_kv(&a.extras)?.into_iter().collect(),
+            })?;
+            println!(
+                "已添加 {}（{}），账户 ID：{}",
+                account.label,
+                kind.display_name(),
+                account.id
+            );
             println!("下一步：mysync provider test {}", account.id);
         }
         ProviderCmd::List => {
@@ -409,7 +526,7 @@ async fn provider_cmd(ctx: Ctx, cmd: ProviderCmd) -> Result<()> {
                 println!("还没有网盘账户。用 `mysync provider add` 添加。");
                 return Ok(());
             }
-            println!("{:<28} {:<12} {:<10} {}", "ID", "类型", "状态", "名称");
+            println!("{:<28} {:<12} {:<10} 名称", "ID", "类型", "状态");
             for a in accounts {
                 println!(
                     "{:<28} {:<12} {:<10} {}",
@@ -421,8 +538,7 @@ async fn provider_cmd(ctx: Ctx, cmd: ProviderCmd) -> Result<()> {
             }
         }
         ProviderCmd::Remove { id } => {
-            ctx.db.delete_account(&id)?;
-            ctx.secrets.delete(&id)?;
+            ctx.delete_account(&id)?;
             println!("已删除账户 {id}（凭据一并清除）");
         }
         ProviderCmd::Test { id } => {
@@ -430,12 +546,28 @@ async fn provider_cmd(ctx: Ctx, cmd: ProviderCmd) -> Result<()> {
                 .db
                 .get_account(&id)?
                 .with_context(|| format!("账户不存在: {id}"))?;
-            let provider = (ctx.engine.factory)(&account)?;
+            let (_lock, provider) = ctx.provider(&id)?;
             let caps = provider.capabilities();
-            println!("{} / {}（{}）", account.label, account.kind.display_name(), account.kind.maturity().label());
-            println!("能力：{}", if caps.badges().is_empty() { "基础".into() } else { caps.badges().join(" · ") });
+            println!(
+                "{} / {}（{}）",
+                account.label,
+                account.kind.display_name(),
+                account.kind.maturity().label()
+            );
+            println!(
+                "能力：{}",
+                if caps.badges().is_empty() {
+                    "基础".into()
+                } else {
+                    caps.badges().join(" · ")
+                }
+            );
             if let Some(q) = provider.quota().await? {
-                println!("容量：{} / {}", util::human_bytes(q.used), util::human_bytes(q.total));
+                println!(
+                    "容量：{} / {}",
+                    util::human_bytes(q.used),
+                    util::human_bytes(q.total)
+                );
             }
             let entries = provider.list("/").await?;
             println!("根目录：{} 项", entries.len());
@@ -450,45 +582,19 @@ async fn provider_cmd(ctx: Ctx, cmd: ProviderCmd) -> Result<()> {
 async fn job_cmd(ctx: Ctx, cmd: JobCmd) -> Result<()> {
     match cmd {
         JobCmd::Add(a) => {
-            let local = a.local.canonicalize().context("本地目录不存在")?;
-            if !local.is_dir() {
-                bail!("--local 必须是目录");
-            }
-            let remote = core_path::normalize_remote(&a.remote)?;
-            if remote == "/" {
-                bail!("--remote 不能是网盘根目录，请指定一个子目录（如 /backups/laptop）");
-            }
-            ctx.db
-                .get_account(&a.provider)?
-                .with_context(|| format!("网盘账户不存在: {}", a.provider))?;
-            let now = Utc::now();
-            let job = Job {
-                id: ulid::Ulid::new().to_string(),
+            let job = ctx.create_job(CreateJobInput {
                 name: a.name,
                 provider_id: a.provider,
-                local_root: local,
-                remote_root: remote,
-                filter: FilterRules {
-                    excludes: a.excludes,
-                    includes: a.includes,
-                    ..Default::default()
-                },
-                schedule: parse_schedule(&a.schedule)?,
-                policy: BackupPolicy {
-                    delete_mode: if a.delete_mode == "mirror" {
-                        DeleteMode::Mirror
-                    } else {
-                        DeleteMode::Versioned
-                    },
-                    keep_snapshots: a.keep_snapshots,
-                    parallel: a.parallel,
-                    ..Default::default()
-                },
-                enabled: true,
-                created_at: now,
-                updated_at: now,
-            };
-            ctx.db.upsert_job(&job)?;
+                local_root: a.local.to_string_lossy().into_owned(),
+                remote_root: a.remote,
+                schedule: a.schedule,
+                excludes: a.excludes,
+                includes: a.includes,
+                delete_mode: a.delete_mode,
+                keep_snapshots: a.keep_snapshots,
+                parallel: a.parallel,
+            })?;
+            println!("仓库独立目录：{}", job.remote_root);
             println!("已创建任务「{}」，ID：{}", job.name, job.id);
             println!("计划：{}", job.schedule.describe());
             println!("试跑：mysync job run {} --dry-run", job.id);
@@ -499,7 +605,7 @@ async fn job_cmd(ctx: Ctx, cmd: JobCmd) -> Result<()> {
                 println!("还没有任务。");
                 return Ok(());
             }
-            println!("{:<28} {:<14} {:<16} {}", "ID", "名称", "计划", "本地目录");
+            println!("{:<28} {:<14} {:<16} 本地目录", "ID", "名称", "计划");
             for j in jobs {
                 println!(
                     "{:<28} {:<14} {:<16} {}",
@@ -511,7 +617,7 @@ async fn job_cmd(ctx: Ctx, cmd: JobCmd) -> Result<()> {
             }
         }
         JobCmd::Remove { id } => {
-            ctx.db.delete_job(&id)?;
+            ctx.delete_job(&id)?;
             println!("已删除任务 {id}（网盘上的历史数据不会自动删除）");
         }
         JobCmd::Run {
@@ -528,8 +634,7 @@ async fn job_cmd(ctx: Ctx, cmd: JobCmd) -> Result<()> {
                 c.cancel();
             });
             let report = ctx
-                .engine
-                .run(
+                .run_backup(
                     &id,
                     RunOptions {
                         trigger: Trigger::Manual,
@@ -544,14 +649,18 @@ async fn job_cmd(ctx: Ctx, cmd: JobCmd) -> Result<()> {
             println!(
                 "\n结果：{:?} · {}",
                 report.status,
-                if report.dry_run { "（干跑，未写入）" } else { "" }
+                if report.dry_run {
+                    "（干跑，未写入）"
+                } else {
+                    ""
+                }
             );
-            if !report.failures.is_empty() {
+            if report.status != mysync_core::SnapshotStatus::Ok {
                 println!("失败 {} 个：", report.failures.len());
                 for (p, e) in report.failures.iter().take(20) {
                     println!("  {p}: {e}");
                 }
-                std::process::exit(2);
+                bail!("任务没有成功完成");
             }
         }
         JobCmd::Restore {
@@ -562,26 +671,26 @@ async fn job_cmd(ctx: Ctx, cmd: JobCmd) -> Result<()> {
             overwrite,
         } => {
             let sink = Arc::new(CliSink::new(false));
-            let report = restore::restore(
-                &ctx.engine,
-                &id,
-                RestoreOptions {
-                    snapshot_id: snapshot,
-                    dest: to.unwrap_or_default(),
-                    only,
-                    overwrite,
-                    verify: true,
-                    cancel: CancellationToken::new(),
-                },
-                sink,
-            )
-            .await?;
+            let report = ctx
+                .restore(
+                    &id,
+                    RestoreOptions {
+                        snapshot_id: snapshot,
+                        dest: to.unwrap_or_default(),
+                        only,
+                        overwrite,
+                        verify: true,
+                        cancel: CancellationToken::new(),
+                    },
+                    sink,
+                )
+                .await?;
             println!("{}", restore::summarize(&report));
             if !report.failed.is_empty() {
                 for (p, e) in report.failed.iter().take(20) {
                     println!("  ✗ {p}: {e}");
                 }
-                std::process::exit(2);
+                bail!("任务没有成功完成");
             }
         }
     }
@@ -596,7 +705,7 @@ fn snapshot_cmd(ctx: Ctx, cmd: SnapshotCmd) -> Result<()> {
                 println!("没有快照。");
                 return Ok(());
             }
-            println!("{:<30} {:<22} {:<10} {}", "快照", "时间", "状态", "摘要");
+            println!("{:<30} {:<22} {:<10} 摘要", "快照", "时间", "状态");
             for s in list {
                 println!(
                     "{:<30} {:<22} {:<10} {}",
@@ -616,28 +725,24 @@ fn snapshot_cmd(ctx: Ctx, cmd: SnapshotCmd) -> Result<()> {
             println!("{}", snap.stats.summary());
             if let Some(json) = json {
                 let manifest: mysync_core::Manifest = serde_json::from_str(&json)?;
-                println!("文件 {} 个，目录 {} 个，删除 {} 个", manifest.entries.len(), manifest.dirs.len(), manifest.deleted.len());
+                println!(
+                    "文件 {} 个，目录 {} 个，删除 {} 个",
+                    manifest.entries.len(),
+                    manifest.dirs.len(),
+                    manifest.deleted.len()
+                );
                 for e in manifest.entries.iter().take(20) {
-                    println!("  {:<50} {:>10}  {}", e.path, util::human_bytes(e.size), &e.blake3[..8.min(e.blake3.len())]);
+                    println!(
+                        "  {:<50} {:>10}  {}",
+                        e.path,
+                        util::human_bytes(e.size),
+                        &e.blake3[..8.min(e.blake3.len())]
+                    );
                 }
             }
         }
     }
     Ok(())
-}
-
-/// 到期时间：interval 以「上次运行」为锚，daily/weekly 以当前时刻为锚。
-fn next_due(job: &Job, last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    if !job.enabled {
-        return None;
-    }
-    match &job.schedule {
-        Schedule::Manual => None,
-        Schedule::Interval { minutes } => {
-            Some(last.unwrap_or(now) + Duration::minutes((*minutes).max(1) as i64))
-        }
-        _ => job.schedule.next_after(last.unwrap_or(now)),
-    }
 }
 
 async fn daemon(data_dir: Option<PathBuf>, once: bool) -> Result<()> {
@@ -648,61 +753,32 @@ async fn daemon(data_dir: Option<PathBuf>, once: bool) -> Result<()> {
         let _ = tokio::signal::ctrl_c().await;
         c.cancel();
     });
-    println!("守护进程启动，Ctrl-C 退出。");
-    loop {
-        let now = Utc::now();
-        let mut earliest: Option<DateTime<Utc>> = None;
-        for job in ctx.db.list_jobs()? {
-            let last = ctx
-                .db
-                .latest_ok_snapshot(&job.id)?
-                .map(|(s, _)| s.created_at);
-            let due = next_due(&job, last, now);
-            let Some(due) = due else { continue };
-            if due <= now {
-                println!("\n[{}] 开始任务「{}」", now.format("%H:%M:%S"), job.name);
-                let sink = Arc::new(CliSink::new(false));
-                match ctx
-                    .engine
-                    .run(
-                        &job.id,
-                        RunOptions {
-                            trigger: Trigger::Scheduled,
-                            cancel: cancel.clone(),
-                            ..Default::default()
-                        },
-                        sink,
-                    )
-                    .await
-                {
-                    Ok(r) => println!("任务「{}」结束：{:?}", job.name, r.status),
-                    Err(e) => eprintln!("任务「{}」失败：{e}", job.name),
-                }
-            } else if earliest.map(|e| due < e).unwrap_or(true) {
-                earliest = Some(due);
-            }
+    let sink = Arc::new(CliSink::new(false));
+    if once {
+        let results = ctx.run_due(sink, cancel).await?;
+        println!("{}", serde_json::to_string_pretty(&results)?);
+        if results
+            .iter()
+            .any(|r| r.status != mysync_runtime::RunStatus::Ok)
+        {
+            bail!("到期任务未全部成功");
         }
-        if once {
-            return Ok(());
-        }
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        let sleep = earliest
-            .map(|e| (e - Utc::now()).to_std().unwrap_or_default())
-            .unwrap_or(std::time::Duration::from_secs(60))
-            .min(std::time::Duration::from_secs(60));
-        tokio::select! {
-            _ = cancel.cancelled() => return Ok(()),
-            _ = tokio::time::sleep(sleep.max(std::time::Duration::from_millis(200))) => {}
-        }
+    } else {
+        println!("守护进程启动，Ctrl-C 退出。");
+        ctx.serve_scheduler(sink, cancel).await;
     }
+    Ok(())
 }
 
 fn doctor(ctx: Ctx) -> Result<()> {
     println!("MySync 自检");
+    println!("设备 ID：{}", ctx.db.device_id()?);
     println!("数据目录：{}", ctx.paths.data_dir.display());
-    println!("数据库：  {}（存在：{}）", ctx.paths.db_path().display(), ctx.paths.db_path().exists());
+    println!(
+        "数据库：  {}（存在：{}）",
+        ctx.paths.db_path().display(),
+        ctx.paths.db_path().exists()
+    );
     let accounts = ctx.db.list_accounts()?;
     let jobs = ctx.db.list_jobs()?;
     println!("账户 {} 个，任务 {} 个", accounts.len(), jobs.len());
@@ -729,6 +805,237 @@ fn doctor(ctx: Ctx) -> Result<()> {
     println!("\n网盘支持：");
     for k in ProviderKind::all() {
         println!("  {:<12} {}", k.as_str(), k.maturity().label());
+    }
+    Ok(())
+}
+
+fn interrupt_token() -> CancellationToken {
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        cancel.cancel();
+    });
+    token
+}
+
+fn endpoint(input: &str) -> Result<mysync_core::sync::EndpointLocation> {
+    use mysync_core::sync::EndpointLocation;
+    if let Some(root) = input.strip_prefix("local:") {
+        return Ok(EndpointLocation::Local { root: root.into() });
+    }
+    if let Some((account_id, root)) = input
+        .strip_prefix("cloud:")
+        .and_then(|rest| rest.split_once(':'))
+    {
+        return Ok(EndpointLocation::Cloud {
+            account_id: account_id.into(),
+            root: root.into(),
+        });
+    }
+    bail!("端点格式：local:/目录 或 cloud:账户ID:/目录")
+}
+
+fn cloud_side(task: &mysync_core::sync::SyncTask, side: &str) -> Result<(String, String)> {
+    let replica = match side {
+        "left" => &task.left,
+        "right" => &task.right,
+        _ => bail!("side 应为 left 或 right"),
+    };
+    match &replica.endpoint.location {
+        mysync_core::sync::EndpointLocation::Cloud { account_id, root } => {
+            Ok((account_id.clone(), root.clone()))
+        }
+        _ => bail!("该端点不是网盘端点；本地文件锁会在进程退出后自动释放"),
+    }
+}
+
+async fn sync_cmd(ctx: Ctx, cmd: SyncCmd) -> Result<()> {
+    match cmd {
+        SyncCmd::Add {
+            name,
+            left,
+            right,
+            dataset,
+            mode,
+            schedule,
+            exclusive_access,
+        } => {
+            let mode = match mode.as_str() {
+                "copy" => mysync_core::sync::SyncMode::Copy,
+                "mirror" => mysync_core::sync::SyncMode::Mirror,
+                "bidirectional" => mysync_core::sync::SyncMode::Bidirectional,
+                _ => bail!("mode 应为 copy / mirror / bidirectional"),
+            };
+            let task = ctx.create_sync_task(mysync_runtime::CreateSyncInput {
+                name,
+                dataset_id: dataset,
+                left: endpoint(&left)?,
+                right: endpoint(&right)?,
+                mode,
+                schedule,
+                exclusive_access,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&task)?);
+            println!("先预览：mysync sync run {} --dry-run", task.id);
+        }
+        SyncCmd::List => println!("{}", serde_json::to_string_pretty(&ctx.list_sync_tasks()?)?),
+        SyncCmd::Run { id, dry_run } => {
+            let report = ctx
+                .run_sync(
+                    &id,
+                    mysync_runtime::SyncOptions {
+                        dry_run,
+                        cancel: interrupt_token(),
+                    },
+                    Arc::new(CliSink::new(false)),
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        SyncCmd::Status { id } => {
+            let task = ctx.sync_task(&id)?;
+            let baseline = ctx
+                .db
+                .get_document::<mysync_sync::model::Baseline>("sync_baseline", &id)?;
+            let journal = ctx
+                .db
+                .get_document::<mysync_sync::model::Journal>("sync_journal", &id)?;
+            let runs = ctx
+                .db
+                .list_runs::<mysync_runtime::RunRecord>(Some(&id), 10)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"task": task, "baseline": baseline, "pending": journal, "runs": runs})
+                )?
+            );
+        }
+        SyncCmd::Remove { id } => ctx.delete_sync_task(&id)?,
+        SyncCmd::Replan {
+            id,
+            preserve_and_replan,
+        } => {
+            if !preserve_and_replan {
+                bail!("必须显式指定 --preserve-and-replan；它保留日志/暂存文件后重新比较两端");
+            }
+            println!("保留位置：{:?}", ctx.replan_sync(&id)?);
+        }
+        SyncCmd::Inspect { id, side } => {
+            let (account, root) = cloud_side(&ctx.sync_task(&id)?, &side)?;
+            let (_lock, provider) = ctx.provider(&account)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &mysync_sync::inspect_cloud(provider, &root, &interrupt_token()).await?
+                )?
+            );
+        }
+        SyncCmd::Unlock {
+            id,
+            side,
+            writer_id,
+            fenced,
+        } => {
+            if !fenced {
+                bail!("请先停止旧执行节点及其上传，再显式指定 --fenced；绝不能只因超时抢锁");
+            }
+            let _task = ctx.task_lock(&id)?;
+            let (account, root) = cloud_side(&ctx.sync_task(&id)?, &side)?;
+            let (_lock, provider) = ctx.provider(&account)?;
+            mysync_sync::unlock_cloud(provider, &root, &writer_id).await?;
+            println!("已解除指定写锁；下一次运行会重放本机未完成日志。");
+        }
+    }
+    Ok(())
+}
+
+async fn repository_cmd(ctx: Ctx, cmd: RepositoryCmd) -> Result<()> {
+    let cancel = interrupt_token();
+    match cmd {
+        RepositoryCmd::Discover { account, root } => {
+            let (_lock, provider) = ctx.provider(&account)?;
+            let repositories =
+                mysync_engine::repository::discover(provider.as_ref(), &root, &cancel).await?;
+            println!("{}", serde_json::to_string_pretty(&repositories)?);
+        }
+        RepositoryCmd::Import { account, root, to } => {
+            let _config = ctx.task_lock("configuration")?;
+            let job = mysync_engine::repository::import(&ctx.engine, &account, &root, to, &cancel)
+                .await?;
+            println!(
+                "只读导入任务 {}；不会接管写入。恢复：mysync job restore {} --to <目录>",
+                job.id, job.id
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn hub_cmd(ctx: Ctx, cmd: HubCmd) -> Result<()> {
+    match cmd {
+        HubCmd::Serve {
+            bind,
+            admin_token_file,
+            behind_tls_proxy,
+        } => {
+            if !bind.ip().is_loopback() && !behind_tls_proxy {
+                bail!("非回环监听需 --behind-tls-proxy；请在 HTTPS 反向代理或安全专网之后部署");
+            }
+            let _lock = ctx.task_lock("hub-service")?;
+            let token_path =
+                admin_token_file.unwrap_or_else(|| ctx.paths.data_dir.join("hub-admin.token"));
+            let token = mysync_hub::ensure_admin_token(&token_path)?;
+            let db = Arc::new(mysync_index::Db::open(&ctx.paths.data_dir.join("hub.db"))?);
+            let hub = mysync_hub::server::Hub::new(db, &token)?;
+            println!(
+                "工作台：http://{bind}\n管理员令牌文件：{}\n此服务不接收文件数据或网盘凭据。",
+                token_path.display()
+            );
+            mysync_hub::server::serve(hub, bind, interrupt_token()).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn agent_cmd(ctx: Ctx, cmd: AgentCmd) -> Result<()> {
+    match cmd {
+        AgentCmd::Configure {
+            url,
+            token_file,
+            allowed_tasks,
+            allow_insecure_http,
+        } => {
+            let token = std::fs::read_to_string(token_file)?;
+            let config = mysync_hub::agent::AgentConfig {
+                url,
+                device_id: ctx.db.device_id()?,
+                allowed_tasks,
+                allow_insecure_http,
+            };
+            mysync_hub::agent::configure(&ctx, config, token.trim())?;
+            println!("已保存本地授权。启动执行节点：mysync agent run");
+        }
+        AgentCmd::Status => {
+            let config: Option<mysync_hub::agent::AgentConfig> =
+                ctx.db.get_document("hub_agent_config", "self")?;
+            println!("{}", serde_json::to_string_pretty(&config)?);
+        }
+        AgentCmd::Run => {
+            let cancel = interrupt_token();
+            let agent = mysync_hub::agent::Agent::load(ctx.clone(), cancel.clone())?
+                .context("请先运行 agent configure")?;
+            let scheduler = ctx.clone();
+            let schedule_cancel = cancel.clone();
+            let handle = tokio::spawn(async move {
+                scheduler
+                    .serve_scheduler(Arc::new(CliSink::new(false)), schedule_cancel)
+                    .await;
+            });
+            agent.serve().await?;
+            cancel.cancel();
+            handle.await?;
+        }
     }
     Ok(())
 }

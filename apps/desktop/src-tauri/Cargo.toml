@@ -4,7 +4,7 @@
 name = "mysync-desktop"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.90"
 
 [lib]
 name = "mysync_desktop_lib"
@@ -29,3 +29,5 @@ mysync-core = { path = "../../../crates/mysync-core" }
 mysync-index = { path = "../../../crates/mysync-index" }
 mysync-engine = { path = "../../../crates/mysync-engine" }
 mysync-providers = { path = "../../../crates/mysync-providers" }
+mysync-runtime = { path = "../../../crates/mysync-runtime" }
+mysync-hub = { path = "../../../crates/mysync-hub" }

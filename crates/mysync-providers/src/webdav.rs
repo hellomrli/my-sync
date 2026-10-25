@@ -3,9 +3,8 @@
 use crate::common::{encode_path, http_status_error, parse_http_date};
 use chrono::{DateTime, Utc};
 use mysync_core::{
-    Capabilities, EntryKind, PResult, ProviderAccount, ProviderError, ProviderKind,
-    RemoteEntry, ResumeState, StorageProvider, TransferObserver, UploadFailure, UploadOutcome,
-    UploadTask,
+    Capabilities, EntryKind, PResult, ProviderAccount, ProviderError, ProviderKind, RemoteEntry,
+    ResumeState, StorageProvider, TransferObserver, UploadFailure, UploadOutcome, UploadTask,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -56,7 +55,9 @@ pub fn new(
     let parsed = url::Url::parse(&endpoint)
         .map_err(|e| ProviderError::Unsupported(format!("WebDAV 地址非法: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(ProviderError::Unsupported("WebDAV 地址必须是 http(s)".into()));
+        return Err(ProviderError::Unsupported(
+            "WebDAV 地址必须是 http(s)".into(),
+        ));
     }
     let base = endpoint.trim_end_matches('/').to_string();
     let base_path = parsed.path().trim_end_matches('/').to_string();
@@ -117,7 +118,10 @@ impl WebdavProvider {
 
     async fn propfind(&self, path: &str, depth: u8) -> PResult<Vec<DavItem>> {
         let resp = self
-            .request(Method::from_bytes(b"PROPFIND").expect("method"), self.url(path))
+            .request(
+                Method::from_bytes(b"PROPFIND").expect("method"),
+                self.url(path),
+            )
             .header("Depth", depth.to_string())
             .header("Content-Type", "application/xml; charset=utf-8")
             .body(PROPFIND_BODY)
@@ -360,7 +364,11 @@ impl StorageProvider for WebdavProvider {
             .find(|i| i.path == want)
             .map(|i| RemoteEntry {
                 path: i.path,
-                kind: if i.is_dir { EntryKind::Dir } else { EntryKind::File },
+                kind: if i.is_dir {
+                    EntryKind::Dir
+                } else {
+                    EntryKind::File
+                },
                 size: i.size,
                 modified: i.modified,
                 id: None,
@@ -376,7 +384,11 @@ impl StorageProvider for WebdavProvider {
             .filter(|i| i.path != want)
             .map(|i| RemoteEntry {
                 path: i.path,
-                kind: if i.is_dir { EntryKind::Dir } else { EntryKind::File },
+                kind: if i.is_dir {
+                    EntryKind::Dir
+                } else {
+                    EntryKind::File
+                },
                 size: i.size,
                 modified: i.modified,
                 id: None,
@@ -391,7 +403,10 @@ impl StorageProvider for WebdavProvider {
             return Ok(());
         }
         let resp = self
-            .request(Method::from_bytes(b"MKCOL").expect("method"), self.url(&normalized))
+            .request(
+                Method::from_bytes(b"MKCOL").expect("method"),
+                self.url(&normalized),
+            )
             .send()
             .await
             .map_err(net_err)?;
@@ -406,10 +421,35 @@ impl StorageProvider for WebdavProvider {
                     return Ok(());
                 }
             }
-            return Err(ProviderError::Conflict(format!("{normalized} 已存在且不是目录")));
+            return Err(ProviderError::Conflict(format!(
+                "{normalized} 已存在且不是目录"
+            )));
         }
         let body = resp.text().await.unwrap_or_default();
         Err(http_status_error(status.as_u16(), &normalized, &body))
+    }
+
+    async fn create_exclusive(&self, path: &str, data: &[u8]) -> PResult<bool> {
+        let path = mysync_core::path::normalize_remote(path)
+            .map_err(|e| ProviderError::Local(e.to_string()))?;
+        self.ensure_dir(&mysync_core::path::parent_remote(&path))
+            .await?;
+        let response = self
+            .request(Method::PUT, self.url(&path))
+            .header("If-None-Match", "*")
+            .body(data.to_vec())
+            .send()
+            .await
+            .map_err(net_err)?;
+        if response.status().is_success() {
+            return Ok(true);
+        }
+        if response.status() == StatusCode::PRECONDITION_FAILED {
+            return Ok(false);
+        }
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        Err(http_status_error(status.as_u16(), &path, &body))
     }
 
     async fn delete(&self, path: &str) -> PResult<()> {
@@ -434,7 +474,10 @@ impl StorageProvider for WebdavProvider {
         let to = mysync_core::path::normalize_remote(to)
             .map_err(|e| ProviderError::Local(e.to_string()))?;
         let resp = self
-            .request(Method::from_bytes(b"MOVE").expect("method"), self.url(&from))
+            .request(
+                Method::from_bytes(b"MOVE").expect("method"),
+                self.url(&from),
+            )
             .header("Destination", self.url(&to))
             .header("Overwrite", "T")
             .send()
@@ -448,13 +491,41 @@ impl StorageProvider for WebdavProvider {
         Err(http_status_error(status.as_u16(), &from, &body))
     }
 
+    fn supports_atomic_publish(&self) -> bool {
+        true
+    }
+
+    async fn rename_no_replace(&self, from: &str, to: &str) -> PResult<()> {
+        let resp = self
+            .request(Method::from_bytes(b"MOVE").unwrap(), self.url(from))
+            .header("Destination", self.url(to))
+            .header("Overwrite", "F")
+            .send()
+            .await
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        if resp.status().is_success() {
+            Ok(())
+        } else if resp.status() == StatusCode::PRECONDITION_FAILED {
+            Err(ProviderError::Conflict(to.into()))
+        } else {
+            Err(http_status_error(
+                resp.status().as_u16(),
+                from,
+                &resp.text().await.unwrap_or_default(),
+            ))
+        }
+    }
+
     async fn copy(&self, from: &str, to: &str) -> PResult<()> {
         let from = mysync_core::path::normalize_remote(from)
             .map_err(|e| ProviderError::Local(e.to_string()))?;
         let to = mysync_core::path::normalize_remote(to)
             .map_err(|e| ProviderError::Local(e.to_string()))?;
         let resp = self
-            .request(Method::from_bytes(b"COPY").expect("method"), self.url(&from))
+            .request(
+                Method::from_bytes(b"COPY").expect("method"),
+                self.url(&from),
+            )
             .header("Destination", self.url(&to))
             .header("Overwrite", "T")
             .send()
@@ -475,22 +546,37 @@ impl StorageProvider for WebdavProvider {
         if task.cancel.is_cancelled() {
             return Err(UploadFailure::Failed(ProviderError::Cancelled));
         }
-        let resp = self.upload_inner(&task).await?;
-        let status = resp.status();
-        if status.is_success() {
-            task.observer.on_progress(task.size, task.size);
-            return Ok(UploadOutcome {
-                entry: Self::to_entry(&task),
-                bytes_sent: task.size,
-                upload_id: None,
-            });
+        self.ensure_dir(&mysync_core::path::parent_remote(task.remote_path))
+            .await
+            .map_err(UploadFailure::Failed)?;
+        for attempt in 0..3 {
+            let error = match self.upload_inner(&task).await {
+                Ok(resp) if resp.status().is_success() => {
+                    task.observer.on_progress(task.size, task.size);
+                    return Ok(UploadOutcome {
+                        entry: Self::to_entry(&task),
+                        bytes_sent: task.size,
+                        upload_id: None,
+                    });
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    http_status_error(status.as_u16(), task.remote_path, &body)
+                }
+                Err(UploadFailure::Failed(e)) => e,
+                Err(e) => return Err(e),
+            };
+            if !error.is_retryable() || attempt == 2 {
+                return Err(UploadFailure::Failed(error));
+            }
+            task.observer.on_retry(attempt + 1, &error);
+            tokio::select! {
+                _ = task.cancel.cancelled() => return Err(UploadFailure::Failed(ProviderError::Cancelled)),
+                _ = tokio::time::sleep(mysync_core::util::backoff_delay(attempt)) => {}
+            }
         }
-        let body = resp.text().await.unwrap_or_default();
-        Err(UploadFailure::Failed(http_status_error(
-            status.as_u16(),
-            task.remote_path,
-            &body,
-        )))
+        unreachable!()
     }
 
     async fn download(
@@ -547,7 +633,9 @@ impl StorageProvider for WebdavProvider {
                 }
             }
         }
-        file.flush().await.map_err(|e| ProviderError::Local(e.to_string()))?;
+        file.flush()
+            .await
+            .map_err(|e| ProviderError::Local(e.to_string()))?;
         Ok(written)
     }
 }

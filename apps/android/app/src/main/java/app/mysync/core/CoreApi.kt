@@ -26,7 +26,10 @@ data class Job(
     val lastStatus: String?,
     val lastAt: String?,
     val lastSummary: String?,
+    val readOnly: Boolean,
 )
+
+data class SyncRelation(val id: String, val name: String, val left: String, val right: String, val mode: String, val datasetId: String)
 
 data class Snapshot(
     val id: String,
@@ -45,6 +48,7 @@ object CoreApi {
 
     class CoreException(message: String) : Exception(message)
 
+    @Synchronized
     fun init(context: Context) {
         if (initialized) return
         val dataDir = File(context.filesDir, "mysync").absolutePath
@@ -109,6 +113,7 @@ object CoreApi {
                 lastStatus = last?.optString("status"),
                 lastAt = last?.optString("createdAt"),
                 lastSummary = last?.optString("summary"),
+                readOnly = o.optBoolean("readOnly", false),
             )
         }
     }
@@ -141,11 +146,77 @@ object CoreApi {
     }
 
     /** 阻塞直到完成；必须在 IO 线程调用。返回一句话摘要。 */
-    fun runJob(jobId: String, dryRun: Boolean = false): String {
-        val data = call("run_job", JSONObject().put("jobId", jobId).put("dryRun", dryRun))
+    fun runJob(jobId: String, dryRun: Boolean = false, runId: String? = null): String {
+        val args = JSONObject().put("jobId", jobId).put("dryRun", dryRun)
+        if (runId != null) args.put("runId", runId)
+        val data = call("run_job", args)
             .getJSONObject("data")
+        if (data.optString("status") != "ok") {
+            throw CoreException("${data.optString("status")}: ${data.optString("summary")}")
+        }
         return data.optString("summary", "完成")
     }
+
+    fun runDue(runId: String? = null): Int {
+        val args = JSONObject()
+        if (runId != null) args.put("runId", runId)
+        val results = call("run_due", args).getJSONArray("data")
+        for (i in 0 until results.length()) {
+            val run = results.getJSONObject(i)
+            if (run.getString("status") != "ok") {
+                throw CoreException("${run.getString("status")}: ${run.optString("error")}")
+            }
+        }
+        return results.length()
+    }
+
+    fun cancelAll() { call("cancel_all") }
+
+    fun newRunId(): String = call("new_run_id").getString("data")
+    fun cancelRun(runId: String) { call("cancel_run", JSONObject().put("runId", runId)) }
+    fun deviceId(): String = call("device_id").getString("data")
+    fun providerSchema(kind: String): JSONObject = call("provider_schema", JSONObject().put("kind", kind)).getJSONObject("data")
+    fun runs(): List<JSONObject> {
+        val arr = call("list_runs").getJSONArray("data")
+        return (0 until arr.length()).map { arr.getJSONObject(it) }
+    }
+    fun listSyncTasks(): List<SyncRelation> {
+        val arr = call("list_sync_tasks").getJSONArray("data")
+        return (0 until arr.length()).map { i ->
+            val row = arr.getJSONObject(i)
+            SyncRelation(row.getString("id"), row.getString("name"),
+                row.getJSONObject("left").getJSONObject("endpoint").getJSONObject("location").getString("root"),
+                row.getJSONObject("right").getJSONObject("endpoint").getJSONObject("location").getString("root"),
+                row.getString("mode"), row.getJSONObject("dataset").getString("id"))
+        }
+    }
+    fun createSyncTask(input: JSONObject): String = call("create_sync_task", input).getJSONObject("data").getString("id")
+    fun deleteSyncTask(id: String) { call("delete_sync_task", JSONObject().put("id", id)) }
+    fun runSyncTask(id: String, dryRun: Boolean = false, runId: String? = null): String {
+        val args = JSONObject().put("id", id).put("dryRun", dryRun)
+        if (runId != null) args.put("runId", runId)
+        val data = call("run_sync_task", args).getJSONObject("data")
+        return "复制 ${data.getLong("copied")}，删除 ${data.getLong("deleted")}，保留冲突 ${data.getJSONArray("conflicts").length()}"
+    }
+    fun mkdirRemote(accountId: String, path: String) { call("mkdir_remote", JSONObject().put("accountId", accountId).put("path", path)) }
+    fun configureAgent(url: String, token: String, tasks: List<String>) {
+        call("configure_agent", JSONObject().put("url", url).put("token", token).put("allowedTasks", JSONArray(tasks)))
+    }
+    fun agentConfig(): JSONObject? = call("agent_status").optJSONObject("data")
+
+    fun restore(jobId: String, snapshotId: String, dest: String, runId: String? = null): String {
+        val args = JSONObject().put("jobId", jobId).put("snapshotId", snapshotId).put("dest", dest).put("overwrite", false)
+        if (runId != null) args.put("runId", runId)
+        val data = call("restore", args).getJSONObject("data")
+        if (data.getInt("failedFiles") > 0) throw CoreException(data.getString("message"))
+        return data.getString("message")
+    }
+    fun discoverRepositories(accountId: String, root: String): List<JSONObject> {
+        val arr = call("discover_repositories", JSONObject().put("accountId", accountId).put("root", root)).getJSONArray("data")
+        return (0 until arr.length()).map { arr.getJSONObject(it) }
+    }
+    fun importRepository(accountId: String, root: String, dest: String): String =
+        call("import_repository", JSONObject().put("accountId", accountId).put("root", root).put("dest", dest)).getJSONObject("data").getString("id")
 
     fun cancelJob(jobId: String) {
         call("cancel_job", JSONObject().put("jobId", jobId))

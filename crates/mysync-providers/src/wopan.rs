@@ -56,6 +56,7 @@ const PART_SIZE: u64 = 8 * 1024 * 1024;
 
 pub struct WopanProvider {
     http: reqwest::Client,
+    credentials: crate::common::CredentialWriter,
     /// 当前 access_token（刷新后原地替换）
     token: RwLock<String>,
     refresh_token: RwLock<Option<String>>,
@@ -75,6 +76,7 @@ pub fn new(
     account: &ProviderAccount,
     secret: Secret,
     http: reqwest::Client,
+    credentials: crate::common::CredentialWriter,
 ) -> PResult<Arc<dyn StorageProvider>> {
     let access_token = secret
         .get("access_token")
@@ -116,6 +118,7 @@ pub fn new(
 
     Ok(Arc::new(WopanProvider {
         http,
+        credentials,
         token: RwLock::new(access_token.unwrap_or_default()),
         refresh_token: RwLock::new(refresh_token),
         family_id,
@@ -598,6 +601,7 @@ impl WopanProvider {
                 )
             })?;
         let new_refresh = find_str_in(&data, &["refreshToken", "refresh_token"]);
+        self.credentials.save(&access, new_refresh.as_deref())?;
 
         *self.token.write() = access;
         if let Some(refresh) = new_refresh {
@@ -1189,6 +1193,15 @@ impl StorageProvider for WopanProvider {
         let start_part = (start_offset / PART_SIZE) as u32 + 1;
         let mut sent = start_offset;
         let mut last_fid: Option<String> = None;
+        task.observer
+            .on_checkpoint(&make_resume(
+                &unique_id,
+                start_offset,
+                &batch_no,
+                &dir_id,
+                &name,
+            ))
+            .map_err(UploadFailure::Failed)?;
 
         task.observer.on_progress(start_offset, task.size);
 
@@ -1258,6 +1271,9 @@ impl StorageProvider for WopanProvider {
             };
 
             sent = offset + chunk.len() as u64;
+            task.observer
+                .on_checkpoint(&make_resume(&unique_id, sent, &batch_no, &dir_id, &name))
+                .map_err(UploadFailure::Failed)?;
             if fid.is_some() {
                 last_fid = fid;
             }

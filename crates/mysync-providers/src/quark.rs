@@ -302,11 +302,7 @@ impl QuarkProvider {
                     self.remember(&acc, &item.fid);
                     parent_fid = item.fid.clone();
                 }
-                Some(_) => {
-                    return Err(ProviderError::Conflict(format!(
-                        "{acc} 已存在且不是目录"
-                    )))
-                }
+                Some(_) => return Err(ProviderError::Conflict(format!("{acc} 已存在且不是目录"))),
                 None if create => {
                     let fid = self.create_child_dir(&parent_fid, seg).await?;
                     self.remember(&acc, &fid);
@@ -368,9 +364,9 @@ impl QuarkProvider {
             "dir_init_lock": false,
         });
         let data = self.api(Method::POST, "/file", &[], Some(&body)).await?;
-        jstr(&data, "fid")
-            .filter(|f| !f.is_empty())
-            .ok_or_else(|| ProviderError::remote("no_fid", format!("夸克创建目录 {name} 未返回 fid")))
+        jstr(&data, "fid").filter(|f| !f.is_empty()).ok_or_else(|| {
+            ProviderError::remote("no_fid", format!("夸克创建目录 {name} 未返回 fid"))
+        })
     }
 
     async fn delete_item(&self, fid: &str, label: &str) -> PResult<()> {
@@ -379,7 +375,9 @@ impl QuarkProvider {
             "filelist": [fid],
             "exclude_fids": [],
         });
-        let data = self.api(Method::POST, "/file/delete", &[], Some(&body)).await?;
+        let data = self
+            .api(Method::POST, "/file/delete", &[], Some(&body))
+            .await?;
         self.poll_task(&data, label).await
     }
 
@@ -390,7 +388,9 @@ impl QuarkProvider {
             "filelist": [fid],
             "exclude_fids": [],
         });
-        let data = self.api(Method::POST, "/file/move", &[], Some(&body)).await?;
+        let data = self
+            .api(Method::POST, "/file/move", &[], Some(&body))
+            .await?;
         self.poll_task(&data, label).await
     }
 
@@ -521,10 +521,7 @@ fn normalize(path: &str) -> PResult<String> {
 
 /// "/a/b.txt" → ("/a", "b.txt")；根目录不要传进来。
 fn split_path(path: &str) -> (String, String) {
-    (
-        parent_remote(path),
-        name_remote(path).to_string(),
-    )
+    (parent_remote(path), name_remote(path).to_string())
 }
 
 fn child_path(parent: &str, name: &str) -> String {
@@ -613,7 +610,8 @@ fn map_quark_error(label: &str, status: i64, code: i64, message: &str) -> Provid
     if matches!(code, 429) || detail.contains("频繁") || detail.contains("限流") {
         return ProviderError::RateLimited(detail);
     }
-    if detail.contains("空间不足") || detail.contains("容量不足") || detail.contains("已满") {
+    if detail.contains("空间不足") || detail.contains("容量不足") || detail.contains("已满")
+    {
         return ProviderError::QuotaExceeded(detail);
     }
     if status >= 500 || matches!(code, 500..=599) {
@@ -674,19 +672,13 @@ fn check_upload_cancel(task: &UploadTask<'_>) -> std::result::Result<(), UploadF
 }
 
 /// `upload/pre` 的关键字段缺一不可，缺了就别再往下走。
-fn need_str(
-    v: &Value,
-    key: &str,
-    label: &str,
-) -> std::result::Result<String, UploadFailure> {
-    jstr(v, key)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            UploadFailure::Failed(ProviderError::remote(
-                "bad_upload_pre",
-                format!("夸克 {label} 未返回 {key}，无法继续上传"),
-            ))
-        })
+fn need_str(v: &Value, key: &str, label: &str) -> std::result::Result<String, UploadFailure> {
+    jstr(v, key).filter(|s| !s.is_empty()).ok_or_else(|| {
+        UploadFailure::Failed(ProviderError::remote(
+            "bad_upload_pre",
+            format!("夸克 {label} 未返回 {key}，无法继续上传"),
+        ))
+    })
 }
 
 // -------------------------------------------------------------------- trait
@@ -828,15 +820,12 @@ impl StorageProvider for QuarkProvider {
             .resolve_dir(&from_parent, false)
             .await?
             .ok_or_else(|| ProviderError::NotFound(from_parent.clone()))?;
-        let to_parent_fid = self
-            .resolve_dir(&to_parent, true)
-            .await?
-            .ok_or_else(|| {
-                ProviderError::remote(
-                    "no_target_parent",
-                    format!("无法解析夸克目标目录 {to_parent}"),
-                )
-            })?;
+        let to_parent_fid = self.resolve_dir(&to_parent, true).await?.ok_or_else(|| {
+            ProviderError::remote(
+                "no_target_parent",
+                format!("无法解析夸克目标目录 {to_parent}"),
+            )
+        })?;
 
         // 目标已存在时按「覆盖」语义处理，与 WebDAV 的 Overwrite: T 保持一致。
         if let Some(existing) = self.lookup_item_fresh(&to).await? {
@@ -935,10 +924,7 @@ impl StorageProvider for QuarkProvider {
         task.observer.on_progress(0, task.size);
 
         let now_ms = Utc::now().timestamp_millis();
-        let updated_at = task
-            .mtime
-            .map(|m| m.timestamp_millis())
-            .unwrap_or(now_ms);
+        let updated_at = task.mtime.map(|m| m.timestamp_millis()).unwrap_or(now_ms);
         let pre_body = json!({
             "ccp_hash_update": true,
             "parallel_upload": true,

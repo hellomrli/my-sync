@@ -79,6 +79,12 @@ pub async fn plan(
     want_md5: bool,
     cancel: &CancellationToken,
 ) -> Result<Plan> {
+    if !scan.errors.is_empty() {
+        return Err(EngineError::Other(format!(
+            "Incomplete scan; no changes are authorized: {}",
+            scan.errors.join("; ")
+        )));
+    }
     let mut plan = Plan {
         dirs: scan.dirs.clone(),
         ..Default::default()

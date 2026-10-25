@@ -1,7 +1,7 @@
 use crate::error::{PResult, ProviderError};
 use crate::model::ProviderKind;
 use crate::path::normalize_remote;
-use crate::source::FileSource;
+use crate::source::ByteSource;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -100,11 +100,7 @@ pub struct ContentHashes {
 impl ContentHashes {
     /// 各网盘秒传/校验要求的 block list（夸克、百度等）。
     pub fn block_list(&self) -> Vec<String> {
-        self.md5
-            .iter()
-            .chain(self.sha1.iter())
-            .cloned()
-            .collect()
+        self.md5.iter().chain(self.sha1.iter()).cloned().collect()
     }
 }
 
@@ -122,7 +118,7 @@ pub struct UploadTask<'a> {
     pub size: u64,
     pub mtime: Option<DateTime<Utc>>,
     pub hashes: &'a ContentHashes,
-    pub source: &'a FileSource,
+    pub source: &'a dyn ByteSource,
     pub resume: Option<&'a ResumeState>,
     pub observer: &'a dyn TransferObserver,
     pub cancel: &'a CancellationToken,
@@ -170,6 +166,11 @@ impl UploadFailure {
 
 /// 传输进度观察者。实现方负责节流（引擎里已有 ThrottledObserver）。
 pub trait TransferObserver: Send + Sync {
+    /// Persist before starting an upload and after every acknowledged part.
+    /// A persistence failure must stop transfer instead of silently losing state.
+    fn on_checkpoint(&self, _state: &ResumeState) -> PResult<()> {
+        Ok(())
+    }
     fn on_progress(&self, sent: u64, total: u64) {
         let _ = (sent, total);
     }
@@ -211,9 +212,29 @@ pub trait StorageProvider: Send + Sync {
 
     async fn rename(&self, from: &str, to: &str) -> PResult<()>;
 
+    /// True only when both create_exclusive and rename_no_replace are atomic.
+    fn supports_atomic_publish(&self) -> bool {
+        false
+    }
+
+    async fn rename_no_replace(&self, _from: &str, _to: &str) -> PResult<()> {
+        Err(ProviderError::Unsupported(
+            "Atomic no-clobber publication".into(),
+        ))
+    }
+
     async fn copy(&self, from: &str, to: &str) -> PResult<()>;
 
-    async fn upload(&self, task: UploadTask<'_>) -> std::result::Result<UploadOutcome, UploadFailure>;
+    /// Atomic create-if-absent, used for ownership and control records. `false`
+    /// means another writer already owns the name. Never emulate with stat+put.
+    async fn create_exclusive(&self, _path: &str, _data: &[u8]) -> PResult<bool> {
+        Err(ProviderError::Unsupported("Atomic create-if-absent".into()))
+    }
+
+    async fn upload(
+        &self,
+        task: UploadTask<'_>,
+    ) -> std::result::Result<UploadOutcome, UploadFailure>;
 
     async fn download(
         &self,

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, formatBytes, type Job, type Notify, type Snapshot } from "../api";
+import { api, formatBytes, RunFailure, type Job, type Notify, type Snapshot } from "../api";
 import type { Live } from "../App";
 import { Badge, Field, Modal, Progress } from "../components/ui";
 
@@ -71,10 +71,10 @@ export default function JobDetail(props: Props) {
             删除任务
           </button>
           <span className="grow" />
-          <button className="btn btn-ghost" onClick={() => props.onRun(job, true)} disabled={running}>
+          <button className="btn btn-ghost" onClick={() => props.onRun(job, true)} disabled={running || job.readOnly}>
             试运行
           </button>
-          <button className="btn btn-primary" onClick={() => props.onRun(job)} disabled={running}>
+          <button className="btn btn-primary" onClick={() => props.onRun(job)} disabled={running || job.readOnly}>
             {running ? "正在备份…" : "立即备份"}
           </button>
         </>
@@ -247,7 +247,7 @@ function RestoreDialog(props: {
       props.notify(rep.failedFiles > 0 ? "err" : "ok", rep.message);
       props.onClose();
     } catch (e) {
-      props.notify("err", String(e));
+      props.notify(e instanceof RunFailure && e.status === "cancelled" ? "info" : "err", String(e));
     } finally {
       setBusy(false);
     }
@@ -263,7 +263,7 @@ function RestoreDialog(props: {
               {props.snapshot.createdAt} · {props.snapshot.totalFiles} 个文件
             </p>
           </div>
-          <button className="icon-btn" onClick={props.onClose}>
+          <button className="icon-btn" onClick={props.onClose} disabled={busy}>
             ×
           </button>
         </header>
@@ -288,8 +288,11 @@ function RestoreDialog(props: {
           </div>
         </div>
         <footer className="modal-foot">
-          <button className="btn btn-ghost" onClick={props.onClose}>
-            取消
+          <button className="btn btn-ghost" onClick={() => {
+            if (!busy) { props.onClose(); return; }
+            api.cancelJob(props.job.id).then(() => props.notify("info", "已请求停止恢复，正在收尾…")).catch(e => props.notify("err", String(e)));
+          }}>
+            {busy ? "停止恢复" : "关闭"}
           </button>
           <button className="btn btn-primary" onClick={run} disabled={busy}>
             {busy ? "恢复中…" : "开始恢复"}

@@ -4,8 +4,8 @@ use crate::engine::{BackupEngine, ProviderFactory, RunOptions};
 use crate::restore::{restore, RestoreOptions};
 use chrono::Utc;
 use mysync_core::{
-    BackupPolicy, DeleteMode, EventSink, FilterRules, Job, ProviderAccount, ProviderKind,
-    Schedule, Secret, SecretStore, SnapshotStatus, StorageProvider, Trigger,
+    BackupPolicy, DeleteMode, EventSink, FilterRules, Job, ProviderAccount, ProviderKind, Schedule,
+    SecretStore, SnapshotStatus, StorageProvider,
 };
 use mysync_index::Db;
 use mysync_providers::mock::MockProvider;
@@ -56,6 +56,7 @@ fn setup() -> Env {
         provider_id: "acc".into(),
         local_root: root.clone(),
         remote_root: "/backup/docs".into(),
+        repository: None,
         filter: FilterRules::default(),
         schedule: Schedule::Manual,
         policy: BackupPolicy {
@@ -70,16 +71,10 @@ fn setup() -> Env {
     db.upsert_job(&job).unwrap();
 
     let mock_for_factory = mock.clone();
-    let factory: ProviderFactory = Arc::new(move |_acc| {
-        Ok(mock_for_factory.clone() as Arc<dyn StorageProvider>)
-    });
+    let factory: ProviderFactory =
+        Arc::new(move |_acc| Ok(mock_for_factory.clone() as Arc<dyn StorageProvider>));
     let secrets: Arc<dyn SecretStore> = Arc::new(mysync_core::secret::MemorySecretStore::default());
-    let engine = BackupEngine::new(
-        db.clone(),
-        secrets,
-        factory,
-        tmp.path().join("data"),
-    );
+    let engine = BackupEngine::new(db.clone(), secrets, factory, tmp.path().join("data"));
 
     Env {
         _tmp: tmp,
@@ -107,17 +102,15 @@ async fn full_backup_version_restore_cycle() {
     assert_eq!(r1.status, SnapshotStatus::Ok, "失败: {:?}", r1.failures);
     assert_eq!(r1.stats.uploaded_files, 2);
     assert_eq!(r1.stats.scanned_files, 2);
-    assert_eq!(
-        env.mock.read("/backup/docs/current/a.txt").unwrap(),
-        b"v1"
-    );
+    assert_eq!(env.mock.read("/backup/docs/current/a.txt").unwrap(), b"v1");
     assert_eq!(
         env.mock.read("/backup/docs/current/sub/b.txt").unwrap(),
         b"b1"
     );
-    assert!(env
-        .mock
-        .exists(&format!("/backup/docs/.mysync/snapshots/{}.json", r1.snapshot_id)));
+    assert!(env.mock.exists(&format!(
+        "/backup/docs/.mysync/snapshots/{}.json",
+        r1.snapshot_id
+    )));
 
     // ---- 修改一个文件：只传改动的，旧内容进 versions ----
     std::fs::write(env.root.join("a.txt"), b"v2-longer").unwrap();
@@ -125,7 +118,10 @@ async fn full_backup_version_restore_cycle() {
     assert_eq!(r2.status, SnapshotStatus::Ok, "失败: {:?}", r2.failures);
     assert_eq!(r2.stats.uploaded_files, 1);
     assert_eq!(r2.stats.skipped_files, 1);
-    assert_eq!(env.mock.read("/backup/docs/current/a.txt").unwrap(), b"v2-longer");
+    assert_eq!(
+        env.mock.read("/backup/docs/current/a.txt").unwrap(),
+        b"v2-longer"
+    );
 
     let v1_hash = mysync_core::hash::blake3_hex(b"v1");
     assert_eq!(
@@ -182,7 +178,10 @@ async fn full_backup_version_restore_cycle() {
     .await
     .unwrap();
     assert_eq!(rep2.failed.len(), 0);
-    assert_eq!(std::fs::read(restore_latest.join("a.txt")).unwrap(), b"v2-longer");
+    assert_eq!(
+        std::fs::read(restore_latest.join("a.txt")).unwrap(),
+        b"v2-longer"
+    );
     assert!(!restore_latest.join("sub/b.txt").exists());
 }
 
@@ -210,12 +209,24 @@ async fn dry_run_writes_nothing() {
 #[tokio::test]
 async fn interrupted_upload_is_retried() {
     let env = setup();
-    env.mock.fail_uploads.store(1, std::sync::atomic::Ordering::SeqCst);
+    env.mock
+        .fail_uploads
+        .store(1, std::sync::atomic::Ordering::SeqCst);
     let report = run(&env).await;
-    assert_eq!(report.status, SnapshotStatus::Ok, "失败: {:?}", report.failures);
+    assert_eq!(
+        report.status,
+        SnapshotStatus::Ok,
+        "失败: {:?}",
+        report.failures
+    );
     assert_eq!(report.stats.uploaded_files, 2);
     // 2 个数据文件 + 1 份快照清单
-    assert_eq!(env.mock.upload_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(
+        env.mock
+            .upload_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        3
+    );
 }
 
 #[tokio::test]
@@ -240,11 +251,11 @@ async fn mirror_mode_deletes_remote() {
     std::fs::remove_file(env.root.join("sub/b.txt")).unwrap();
     run(&env).await;
     assert!(!env.mock.exists("/backup/docs/current/sub/b.txt"));
-    assert!(env
-        .mock
-        .files()
-        .iter()
-        .all(|(p, _)| !p.contains("/versions/")),
+    assert!(
+        env.mock
+            .files()
+            .iter()
+            .all(|(p, _)| !p.contains("/versions/")),
         "mirror 模式不应产生历史版本"
     );
 }

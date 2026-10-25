@@ -3,6 +3,10 @@
 node_modules/
 dist/
 .gradle/
+**/build/
+/apps/desktop/src-tauri/gen/
+__pycache__/
+.venv/
 local.properties
 *.so
 !apps/android/app/src/main/jniLibs/.gitkeep

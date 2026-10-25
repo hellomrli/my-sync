@@ -1,5 +1,5 @@
 use crate::provider::EntryKind;
-use chrono::{DateTime, Datelike, Duration, Local, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Days, Duration, Local, LocalResult, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -178,17 +178,22 @@ impl Default for FilterRules {
 /// 计划。时间统一按本机时区解释。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Default)]
 pub enum Schedule {
+    #[default]
     Manual,
-    Interval { minutes: u32 },
-    Daily { hour: u32, minute: u32 },
-    Weekly { weekday: u32, hour: u32, minute: u32 },
-}
-
-impl Default for Schedule {
-    fn default() -> Self {
-        Schedule::Manual
-    }
+    Interval {
+        minutes: u32,
+    },
+    Daily {
+        hour: u32,
+        minute: u32,
+    },
+    Weekly {
+        weekday: u32,
+        hour: u32,
+        minute: u32,
+    },
 }
 
 impl Schedule {
@@ -209,7 +214,9 @@ impl Schedule {
                 minute,
             } => {
                 let names = ["一", "二", "三", "四", "五", "六", "日"];
-                let w = names.get((*weekday as usize).clamp(1, 7) - 1).unwrap_or(&"?");
+                let w = names
+                    .get((*weekday as usize).clamp(1, 7) - 1)
+                    .unwrap_or(&"?");
                 format!("每周{w} {hour:02}:{minute:02}")
             }
         }
@@ -226,10 +233,11 @@ impl Schedule {
             let (h, m) = rest
                 .split_once(':')
                 .ok_or_else(|| "daily 格式应为 daily:HH:MM".to_string())?;
-            return Ok(Schedule::Daily {
+            return Schedule::Daily {
                 hour: h.trim().parse().map_err(|_| "小时不合法".to_string())?,
                 minute: m.trim().parse().map_err(|_| "分钟不合法".to_string())?,
-            });
+            }
+            .validated();
         }
         if let Some(rest) = s.strip_prefix("weekly:") {
             let (w, hm) = rest
@@ -238,79 +246,115 @@ impl Schedule {
             let (h, m) = hm
                 .split_once(':')
                 .ok_or_else(|| "weekly 时间应为 HH:MM".to_string())?;
-            return Ok(Schedule::Weekly {
+            return Schedule::Weekly {
                 weekday: w.trim().parse().map_err(|_| "星期不合法".to_string())?,
                 hour: h.trim().parse().map_err(|_| "小时不合法".to_string())?,
                 minute: m.trim().parse().map_err(|_| "分钟不合法".to_string())?,
-            });
+            }
+            .validated();
         }
         if let Some(h) = s.strip_suffix('h') {
-            return Ok(Schedule::Interval {
-                minutes: h.trim().parse::<u32>().map_err(|_| "小时数不合法".to_string())? * 60,
-            });
+            return Schedule::Interval {
+                minutes: h
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| "小时数不合法".to_string())?
+                    .checked_mul(60)
+                    .ok_or_else(|| "小时数溢出".to_string())?,
+            }
+            .validated();
         }
         if let Some(m) = s.strip_suffix('m') {
-            return Ok(Schedule::Interval {
-                minutes: m.trim().parse::<u32>().map_err(|_| "分钟数不合法".to_string())?,
-            });
+            return Schedule::Interval {
+                minutes: m
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| "分钟数不合法".to_string())?,
+            }
+            .validated();
         }
         Err(format!(
             "无法识别的计划 `{s}`，可用：manual / 30m / 2h / daily:03:30 / weekly:1,03:30"
         ))
     }
 
-    /// 下一次触发时间（UTC）。Manual 返回 None。
-    pub fn next_after(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        match self {
-            Schedule::Manual => None,
-            Schedule::Interval { minutes } => {
-                Some(now + Duration::minutes((*minutes).max(1) as i64))
-            }
-            Schedule::Daily { hour, minute } => {
-                let local = now.with_timezone(&Local);
-                let time = NaiveTime::from_hms_opt(*hour, *minute, 0)?;
-                let today = local.date_naive().and_time(time);
-                let mut candidate = Local.from_local_datetime(&today).single()?;
-                if candidate <= local {
-                    candidate += Duration::days(1);
-                }
-                Some(candidate.with_timezone(&Utc))
-            }
-            Schedule::Weekly {
+    fn validated(self) -> std::result::Result<Self, String> {
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let valid = match self {
+            Self::Manual => true,
+            Self::Interval { minutes } => *minutes > 0,
+            Self::Daily { hour, minute } => *hour < 24 && *minute < 60,
+            Self::Weekly {
                 weekday,
                 hour,
                 minute,
-            } => {
-                let local = now.with_timezone(&Local);
-                let time = NaiveTime::from_hms_opt(*hour, *minute, 0)?;
-                let target = (*weekday).clamp(1, 7);
-                let current = local.weekday().number_from_monday();
-                let mut days = (target + 7 - current) % 7;
-                let today = local.date_naive().and_time(time);
-                let mut candidate = Local.from_local_datetime(&today).single()?;
-                if candidate <= local {
-                    days = if days == 0 { 7 } else { days };
-                }
-                candidate += Duration::days(days as i64);
-                Some(candidate.with_timezone(&Utc))
+            } => (1..=7).contains(weekday) && *hour < 24 && *minute < 60,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("Invalid schedule range".into())
+        }
+    }
+
+    /// Calendar schedules follow wall-clock time, not fixed 24-hour durations.
+    pub fn next_after(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.next_after_in(now, &Local)
+    }
+
+    pub fn next_after_in<T: TimeZone>(
+        &self,
+        now: DateTime<Utc>,
+        zone: &T,
+    ) -> Option<DateTime<Utc>> {
+        self.validate().ok()?;
+        let (hour, minute, weekday) = match self {
+            Self::Manual => return None,
+            Self::Interval { minutes } => {
+                return now.checked_add_signed(Duration::minutes(*minutes as i64))
+            }
+            Self::Daily { hour, minute } => (*hour, *minute, None),
+            Self::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => (*hour, *minute, Some(*weekday)),
+        };
+        let date = now.with_timezone(zone).date_naive();
+        let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+        for days in 0..=14 {
+            let day = date.checked_add_days(Days::new(days))?;
+            if weekday.is_some_and(|w| day.weekday().number_from_monday() != w) {
+                continue;
+            }
+            // Skip nonexistent local times. On a repeated hour select the first
+            // occurrence strictly after now; never stop scheduling at DST changes.
+            let candidates = match zone.from_local_datetime(&day.and_time(time)) {
+                LocalResult::None => continue,
+                LocalResult::Single(a) => vec![a.with_timezone(&Utc)],
+                LocalResult::Ambiguous(a, b) => vec![a.with_timezone(&Utc), b.with_timezone(&Utc)],
+            };
+            if let Some(at) = candidates.into_iter().filter(|at| *at > now).min() {
+                return Some(at);
             }
         }
+        None
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum DeleteMode {
     /// 本地删除后，网盘旧版本进 `.mysync/versions`，不真删（默认，最安全）
+    #[default]
     Versioned,
     /// 本地删除后，网盘也删
     Mirror,
-}
-
-impl Default for DeleteMode {
-    fn default() -> Self {
-        DeleteMode::Versioned
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,7 +378,7 @@ impl Default for BackupPolicy {
             delete_mode: DeleteMode::Versioned,
             keep_snapshots: 30,
             keep_version_days: 90,
-            verify_after_upload: false,
+            verify_after_upload: true,
             parallel: 3,
             skip_larger_than: 0,
         }
@@ -349,12 +393,25 @@ pub struct Job {
     pub local_root: PathBuf,
     /// 网盘内任务根目录，如 `/backups/laptop`；任务数据都落在它下面。
     pub remote_root: String,
+    #[serde(default)]
+    pub repository: Option<RepositoryBinding>,
     pub filter: FilterRules,
     pub schedule: Schedule,
     pub policy: BackupPolicy,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepositoryBinding {
+    pub id: String,
+    pub owner_device: String,
+    #[serde(default)]
+    pub read_only: bool,
+    /// Weak storage APIs use a randomly allocated, device-owned directory.
+    #[serde(default)]
+    pub isolated: bool,
 }
 
 impl Job {
@@ -512,4 +569,59 @@ pub struct Manifest {
 
 impl Manifest {
     pub const SCHEMA: u32 = 1;
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_out_of_range_and_overflow() {
+        for input in [
+            "0m",
+            "0h",
+            "4294967295h",
+            "daily:24:00",
+            "daily:12:60",
+            "weekly:0,03:00",
+            "weekly:8,12:00",
+        ] {
+            assert!(Schedule::parse(input).is_err(), "{input}");
+        }
+        assert_eq!(
+            Schedule::parse("2h").unwrap(),
+            Schedule::Interval { minutes: 120 }
+        );
+    }
+
+    #[test]
+    fn wall_clock_daily_and_weekly_survive_dst() {
+        let zone = chrono_tz::America::New_York;
+        let now = Utc.with_ymd_and_hms(2026, 3, 7, 13, 0, 0).unwrap();
+        let daily = Schedule::Daily { hour: 9, minute: 0 };
+        let today = daily.next_after_in(now, &zone).unwrap();
+        assert_eq!(today, Utc.with_ymd_and_hms(2026, 3, 7, 14, 0, 0).unwrap());
+        assert_eq!(
+            daily.next_after_in(today, &zone).unwrap(),
+            Utc.with_ymd_and_hms(2026, 3, 8, 13, 0, 0).unwrap()
+        );
+        let weekly = Schedule::Weekly {
+            weekday: 7,
+            hour: 9,
+            minute: 0,
+        };
+        assert_eq!(
+            weekly.next_after_in(now, &zone).unwrap(),
+            Utc.with_ymd_and_hms(2026, 3, 8, 13, 0, 0).unwrap()
+        );
+        let gap = Schedule::Daily {
+            hour: 2,
+            minute: 30,
+        };
+        assert_eq!(
+            gap.next_after_in(Utc.with_ymd_and_hms(2026, 3, 8, 5, 0, 0).unwrap(), &zone)
+                .unwrap(),
+            Utc.with_ymd_and_hms(2026, 3, 9, 6, 30, 0).unwrap()
+        );
+    }
 }

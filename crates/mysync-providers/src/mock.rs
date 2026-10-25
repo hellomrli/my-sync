@@ -54,7 +54,11 @@ impl MockProvider {
     }
 
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
-        self.fs.lock().get(path).filter(|n| n.kind == EntryKind::File).map(|n| n.data.clone())
+        self.fs
+            .lock()
+            .get(path)
+            .filter(|n| n.kind == EntryKind::File)
+            .map(|n| n.data.clone())
     }
 
     pub fn seed(&self, path: &str, data: Vec<u8>) {
@@ -138,7 +142,11 @@ impl StorageProvider for MockProvider {
     async fn list(&self, path: &str) -> PResult<Vec<RemoteEntry>> {
         let dir = mysync_core::path::normalize_remote(path)
             .map_err(|e| ProviderError::Local(e.to_string()))?;
-        let prefix = if dir == "/" { "/".to_string() } else { format!("{dir}/") };
+        let prefix = if dir == "/" {
+            "/".to_string()
+        } else {
+            format!("{dir}/")
+        };
         let fs = self.fs.lock();
         let mut out = Vec::new();
         for (p, n) in fs.iter() {
@@ -161,6 +169,23 @@ impl StorageProvider for MockProvider {
         Ok(())
     }
 
+    async fn create_exclusive(&self, path: &str, data: &[u8]) -> PResult<bool> {
+        let mut fs = self.fs.lock();
+        if fs.contains_key(path) {
+            return Ok(false);
+        }
+        fs.insert(
+            path.into(),
+            Node {
+                kind: EntryKind::File,
+                size: data.len() as u64,
+                mtime: Some(Utc::now()),
+                data: data.to_vec(),
+            },
+        );
+        Ok(true)
+    }
+
     async fn delete(&self, path: &str) -> PResult<()> {
         let path = mysync_core::path::normalize_remote(path)
             .map_err(|e| ProviderError::Local(e.to_string()))?;
@@ -179,7 +204,9 @@ impl StorageProvider for MockProvider {
         let to = mysync_core::path::normalize_remote(to)
             .map_err(|e| ProviderError::Local(e.to_string()))?;
         let mut fs = self.fs.lock();
-        let node = fs.remove(&from).ok_or_else(|| ProviderError::NotFound(from.clone()))?;
+        let node = fs
+            .remove(&from)
+            .ok_or_else(|| ProviderError::NotFound(from.clone()))?;
         let prefix = format!("{from}/");
         let moved: Vec<(String, Node)> = fs
             .iter()
@@ -194,13 +221,32 @@ impl StorageProvider for MockProvider {
         Ok(())
     }
 
+    fn supports_atomic_publish(&self) -> bool {
+        true
+    }
+
+    async fn rename_no_replace(&self, from: &str, to: &str) -> PResult<()> {
+        let mut fs = self.fs.lock();
+        if fs.contains_key(to) {
+            return Err(ProviderError::Conflict(to.into()));
+        }
+        let node = fs
+            .remove(from)
+            .ok_or_else(|| ProviderError::NotFound(from.into()))?;
+        fs.insert(to.into(), node);
+        Ok(())
+    }
+
     async fn copy(&self, from: &str, to: &str) -> PResult<()> {
         let from = mysync_core::path::normalize_remote(from)
             .map_err(|e| ProviderError::Local(e.to_string()))?;
         let to = mysync_core::path::normalize_remote(to)
             .map_err(|e| ProviderError::Local(e.to_string()))?;
         let mut fs = self.fs.lock();
-        let node = fs.get(&from).cloned().ok_or_else(|| ProviderError::NotFound(from.clone()))?;
+        let node = fs
+            .get(&from)
+            .cloned()
+            .ok_or_else(|| ProviderError::NotFound(from.clone()))?;
         let prefix = format!("{from}/");
         let children: Vec<(String, Node)> = fs
             .iter()
@@ -279,7 +325,9 @@ impl StorageProvider for MockProvider {
             .map(|n| n.data.clone())
             .ok_or_else(|| ProviderError::NotFound(path.to_string()))?;
         if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| ProviderError::Local(e.to_string()))?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| ProviderError::Local(e.to_string()))?;
         }
         tokio::fs::write(dest, &data)
             .await

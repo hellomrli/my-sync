@@ -1,0 +1,19 @@
+# Example user service: configure accounts, tasks and pairing as this user first.
+[Unit]
+Description=MySync execution node and local scheduler
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=MYSYNC_HOME=%h/.local/share/mysync
+ExecStart=/usr/local/bin/mysync agent run
+Restart=on-failure
+RestartSec=15
+KillSignal=SIGINT
+TimeoutStopSec=60
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

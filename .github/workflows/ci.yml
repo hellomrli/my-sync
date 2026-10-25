@@ -6,22 +6,61 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   core:
-    name: Rust 核心测试
-    runs-on: ubuntu-22.04
+    name: Runtime and integration tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo fmt --all -- --check
+      - if: runner.os == 'Linux'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - run: cargo build --locked -p mysync-cli -p mysync-ffi
+      - run: python tools/ffi_smoke.py
+      - if: runner.os == 'Linux'
+        run: python tools/webdav_smoke.py
+      - if: runner.os == 'Windows'
+        run: python tools/webdav_smoke.py --binary target/debug/mysync.exe
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: 22
+      - name: Browser workbench acceptance (desktop and mobile)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          npm install --prefix "$RUNNER_TEMP/mysync-browser" --no-save playwright@1.56.0
+          "$RUNNER_TEMP/mysync-browser/node_modules/.bin/playwright" install --with-deps chromium
+          PLAYWRIGHT_MODULE="$RUNNER_TEMP/mysync-browser/node_modules/playwright/index.mjs" \
+          MYSYNC_SCREENSHOTS="$RUNNER_TEMP/mysync-screenshots" node tools/workbench_smoke.mjs
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Linux'
+        with:
+          name: workbench-screenshots
+          path: ${{ runner.temp }}/mysync-screenshots
+          if-no-files-found: ignore
 
   web:
-    name: 桌面端前端构建
-    runs-on: ubuntu-22.04
+    name: Desktop frontend
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -32,21 +71,22 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
-      - run: pnpm install --frozen-lockfile
-        working-directory: apps/desktop
-      - run: pnpm build
-        working-directory: apps/desktop
+      - run: pnpm --dir apps/desktop install --frozen-lockfile
+      - run: pnpm --dir apps/desktop build
+      - run: node --check crates/mysync-hub/web/workbench.js
 
   desktop-check:
-    name: 桌面端 Rust 编译检查
+    name: Native desktop host
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: 安装 Tauri 系统依赖
+      - name: Tauri system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri -> target
@@ -58,10 +98,39 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
-      - run: pnpm install --frozen-lockfile
-        working-directory: apps/desktop
-      - run: pnpm build
-        working-directory: apps/desktop
-      - name: cargo check
-        working-directory: apps/desktop/src-tauri
-        run: cargo check --locked
+      - run: pnpm --dir apps/desktop install --frozen-lockfile
+      - run: pnpm --dir apps/desktop build
+      - run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+      - run: cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  android:
+    name: Android ARM64 APK (JNI and Kotlin)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - name: SDK and NDK
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;34.0.0" "ndk;26.1.10909125"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Build JNI library
+        run: |
+          cargo install cargo-ndk --locked
+          cargo ndk --platform 26 -t arm64-v8a -o apps/android/app/src/main/jniLibs build --locked -p mysync-ffi
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build APK
+        working-directory: apps/android
+        run: ./gradlew assembleDebug -PmysyncAbis=arm64-v8a --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-debug
+          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

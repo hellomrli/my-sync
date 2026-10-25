@@ -1,0 +1,25 @@
+[Unit]
+Description=MySync optional control plane
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=mysync-hub
+Group=mysync-hub
+StateDirectory=mysync-hub
+UMask=0077
+ExecStart=/usr/local/bin/mysync --data-dir /var/lib/mysync-hub hub serve --bind 127.0.0.1:8787
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGINT
+TimeoutStopSec=40
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

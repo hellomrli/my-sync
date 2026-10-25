@@ -45,17 +45,14 @@ impl AppPaths {
     }
 
     pub fn ensure(&self) -> Result<()> {
-        for dir in [
-            self.data_dir.clone(),
-            self.manifests_dir(),
-            self.log_dir(),
-        ] {
+        for dir in [self.data_dir.clone(), self.manifests_dir(), self.log_dir()] {
             std::fs::create_dir_all(&dir)?;
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.data_dir, std::fs::Permissions::from_mode(0o700));
+            let _ =
+                std::fs::set_permissions(&self.data_dir, std::fs::Permissions::from_mode(0o700));
         }
         Ok(())
     }

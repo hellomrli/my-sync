@@ -1,0 +1,99 @@
+#!/usr/bin/env node
+// Requires playwright; see docs/acceptance.md for an isolated installation.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright");
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const temp = await mkdtemp(path.join(os.tmpdir(), "mysync-workbench-"));
+const binary = process.env.MYSYNC_BINARY || path.join(root, "target/debug/mysync");
+const reservation = net.createServer();
+await new Promise(resolve => reservation.listen(0, "127.0.0.1", resolve));
+const port = reservation.address().port;
+await new Promise(resolve => reservation.close(resolve));
+const url = `http://127.0.0.1:${port}`;
+const hub = spawn(binary, ["--data-dir", temp, "hub", "serve", "--bind", `127.0.0.1:${port}`], { stdio: "ignore" });
+let browser;
+const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const id = () => "01" + Array.from(randomBytes(24), b => alphabet[b & 31]).join("");
+try {
+  let ready = false;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    ready = await fetch(`${url}/health`).then(r => r.ok).catch(() => false);
+    if (ready) break;
+    if (hub.exitCode !== null) throw new Error("Hub exited before becoming ready");
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert(ready, "Hub did not become ready");
+  const admin = (await readFile(path.join(temp, "hub-admin.token"), "utf8")).trim();
+  async function api(route, token = admin, body) {
+    const response = await fetch(`${url}${route}`, { method: body === undefined ? "GET" : "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    assert(response.ok, `HTTP ${response.status} on ${route}`);
+    assert(response.headers.get("content-security-policy")?.includes("frame-ancestors 'none'"));
+    return response.json();
+  }
+  browser = await chromium.launch({ headless: true, ...(process.env.CHROME ? { executablePath: process.env.CHROME } : {}) });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto(url);
+  await page.locator("#admin-token").fill(admin);
+  await page.locator("#login-form button").click();
+  await page.locator("#workspace").waitFor({ state: "visible" });
+  await page.locator(".enroll summary").click();
+  const device = id(), task = id();
+  await page.locator("input[name=id]").fill(device);
+  await page.locator("input[name=name]").fill("Browser test node");
+  await page.locator("#enroll-form button").click();
+  await page.locator("#enrollment").waitFor({ state: "visible" });
+  const enrollment = await page.locator("#enrollment").innerText();
+  const token = enrollment.split("\n")[1].trim();
+  assert(token.length >= 32);
+  const unsafeName = '<img src=x onerror="window.injected=true">';
+  await api(`/agent/v1/devices/${device}/poll`, token, { version: 1, tasks: [{ id: task, name: unsafeName, kind: "sync" }] });
+  await page.locator("#refresh").click();
+  await page.locator(".task-title strong").filter({ hasText: unsafeName }).waitFor();
+  assert.equal(await page.locator(".task img").count(), 0);
+  await page.locator(".task button").nth(0).click();
+  await page.locator("#commands .status.queued").waitFor();
+  const commands = await api("/api/commands");
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].request.dry_run, true);
+  assert.deepEqual(Object.keys(commands[0].request).sort(), ["action", "dry_run", "id", "task_id"]);
+  await api(`/agent/v1/devices/${device}/result`, token, { id: commands[0].request.id, status: "succeeded", code: "completed", changed_files: 2, conflicts: 1 });
+  await page.locator("#refresh").click();
+  await page.locator("#commands .status.succeeded").waitFor();
+  assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
+  assert.equal(await page.evaluate(() => window.injected), undefined);
+  const output = process.env.MYSYNC_SCREENSHOTS || path.join(temp, "screenshots");
+  await mkdir(output, { recursive: true });
+  // Hide the one-time enrollment secret before producing visual evidence.
+  await page.locator(".enroll summary").click();
+  await page.screenshot({ path: path.join(output, "workbench-desktop.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.screenshot({ path: path.join(output, "workbench-mobile.png"), fullPage: true });
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "Mobile page overflows horizontally");
+  page.once("dialog", dialog => dialog.accept());
+  await page.locator(".device .danger").click();
+  await page.locator(".device.offline").waitFor();
+  assert.equal((await api("/api/devices"))[0].revoked, true);
+  await page.locator("#logout").click();
+  await page.locator("#login").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#enrollment").innerText(), "");
+  assert.deepEqual(errors, []);
+  console.log("Workbench browser acceptance passed: login, enrollment, safe rendering, command/results, mobile layout, revocation and logout.");
+} finally {
+  await browser?.close();
+  if (hub.exitCode === null) {
+    hub.kill("SIGINT");
+    await new Promise(resolve => hub.once("exit", resolve));
+  }
+  await rm(temp, { recursive: true, force: true });
+}
