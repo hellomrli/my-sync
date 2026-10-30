@@ -2,6 +2,7 @@
 """Exercise the real CLI and HTTP provider, including repository recovery."""
 
 import argparse
+from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -41,12 +42,12 @@ def main():
             (source / relative).write_bytes(b"original")
             (source / "zero").touch()
             run("job", "add", "--name", "http-backup", "--provider", account_id, "--local", source, "--remote", "/backups", "--parallel", "2")
-            with sqlite3.connect(home / "mysync.db") as db:
+            with closing(sqlite3.connect(home / "mysync.db")) as db:
                 job_id, root = db.execute("SELECT id,remote_root FROM jobs").fetchone()
             run("job", "run", job_id, "--dry-run")
             assert not (dav.root / root.lstrip("/")).exists(), "Dry run modified remote repository"
             run("job", "run", job_id)
-            with sqlite3.connect(home / "mysync.db") as db:
+            with closing(sqlite3.connect(home / "mysync.db")) as db:
                 first = db.execute("SELECT id FROM snapshots WHERE status='ok' ORDER BY created_at").fetchone()[0]
             (source / relative).write_bytes(b"modified content")
             run("job", "run", job_id)

@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "版本号（不带 v，例如 0.1.0）"
+        description: "版本号（不带 v，必须与源码版本一致）"
         required: true
-        default: "0.1.0"
+        default: "0.2.0-beta.1"
 
 permissions:
   contents: write
@@ -18,16 +18,30 @@ env:
 
 jobs:
   tests:
-    name: Release acceptance gate
-    runs-on: ubuntu-24.04
+    name: Release acceptance gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify release versions
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: python tools/check_versions.py
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
       - run: cargo build --locked -p mysync-cli -p mysync-ffi
-      - run: python3 tools/webdav_smoke.py
-      - run: python3 tools/ffi_smoke.py
+      - if: runner.os == 'Linux'
+        run: python tools/webdav_smoke.py
+      - if: runner.os == 'Windows'
+        run: python tools/webdav_smoke.py --binary target/debug/mysync.exe
+      - run: python tools/ffi_smoke.py
 
   cli:
     name: CLI · ${{ matrix.name }}
@@ -119,7 +133,7 @@ jobs:
         working-directory: apps/desktop
       - name: 打包桌面端
         working-directory: apps/desktop
-        run: pnpm tauri build --bundles ${{ matrix.bundles }}
+        run: pnpm tauri build --bundles ${{ matrix.bundles }} -- --locked
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.name }}
@@ -177,25 +191,45 @@ jobs:
     needs: [tests, cli, desktop, android]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve release metadata
+        id: metadata
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: python tools/check_versions.py
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: 列出产物
-        run: ls -laR artifacts
-      - name: 创建/更新 Release
+      - name: Generate checksums
+        working-directory: artifacts
+        run: |
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' \
+            | sort -z | xargs -0 sha256sum > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          ls -lh
+      - name: 上传全部产物后发布 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.metadata.outputs.tag }}
+          PRERELEASE: ${{ steps.metadata.outputs.prerelease }}
         run: |
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            TAG="${{ github.ref_name }}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true \
+              || { echo "Refusing to replace an already published release"; exit 1; }
           else
-            TAG="v${{ inputs.version }}"
+            NOTES="docs/releases/$TAG.md"
+            if [ -f "$NOTES" ]; then NOTES_ARGS=(--notes-file "$NOTES"); else NOTES_ARGS=(--generate-notes); fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "MySync $TAG" --draft \
+              --prerelease="$PRERELEASE" "${NOTES_ARGS[@]}"
           fi
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-                 --title "MySync $TAG" --generate-notes
           find artifacts -type f -print0 | while IFS= read -r -d '' f; do
             echo "上传 $f"
             gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber
           done
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --draft=false --prerelease="$PRERELEASE"
