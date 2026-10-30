@@ -112,6 +112,7 @@ impl Hub {
             )
             .route("/api/devices", get(list_devices).post(register_device))
             .route("/api/devices/{id}/revoke", post(revoke_device))
+            .route("/api/devices/{id}/rotate-token", post(rotate_device_token))
             .route("/api/devices/{id}/commands", post(create_command))
             .route("/api/commands", get(list_commands))
             .route("/agent/v1/devices/{id}/poll", post(poll))
@@ -203,14 +204,81 @@ async fn revoke_device(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     hub.admin(&headers)?;
+    valid_id(&id)?;
     let _lock = hub.mutation.lock();
     let mut device: Device = hub
         .db
         .get_document("hub_device", &id)?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "device_not_found"))?;
     device.revoked = true;
-    hub.db.put_document("hub_device", &id, &device)?;
+    device.tasks.clear();
+    reset_device_access(&hub, &device, "device_revoked")?;
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotateDeviceToken {
+    #[serde(default)]
+    reactivate: bool,
+}
+
+async fn rotate_device_token(
+    State(hub): State<Arc<Hub>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(input): Json<RotateDeviceToken>,
+) -> ApiResult<Json<Value>> {
+    hub.admin(&headers)?;
+    valid_id(&id)?;
+    let _lock = hub.mutation.lock();
+    let mut device: Device = hub
+        .db
+        .get_document("hub_device", &id)?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "device_not_found"))?;
+    if device.revoked && !input.reactivate {
+        return Err(ApiError(StatusCode::FORBIDDEN, "device_revoked"));
+    }
+    let token = random_token();
+    device.token_hash = token_hash(&token);
+    device.revoked = false;
+    device.last_seen = None;
+    device.tasks.clear();
+    reset_device_access(&hub, &device, "credentials_rotated")?;
+    Ok(Json(json!({"id": id, "token": token})))
+}
+
+fn reset_device_access(hub: &Hub, device: &Device, code: &str) -> ApiResult<()> {
+    let mut commands: Vec<Command> = hub
+        .db
+        .list_documents::<Command>("hub_command")?
+        .into_iter()
+        .filter(|command| command.device_id == device.id && !command.status.terminal())
+        .collect();
+    for command in &mut commands {
+        // Already delivered work may still be running offline; never report it
+        // as successfully cancelled or replay it under replacement credentials.
+        command.status = if command.status == CommandStatus::Queued {
+            CommandStatus::Rejected
+        } else {
+            CommandStatus::Failed
+        };
+        command.result = Some(CommandResult {
+            id: command.request.id.clone(),
+            status: command.status,
+            code: code.into(),
+            changed_files: 0,
+            conflicts: 0,
+        });
+    }
+    let mut documents = vec![("hub_device", device.id.as_str(), json!(device))];
+    documents.extend(
+        commands
+            .iter()
+            .map(|command| ("hub_command", command.request.id.as_str(), json!(command))),
+    );
+    hub.db.put_documents(&documents)?;
+    Ok(())
 }
 
 async fn create_command(

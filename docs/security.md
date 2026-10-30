@@ -35,7 +35,20 @@ is no end-to-end encryption or encrypted filename layer.
 The hub uses separate high-entropy admin and device bearer tokens. It stores
 token hashes, compares them in constant time and rejects revoked devices. The
 admin token is loaded from a private file; device tokens are returned once at
-registration and stored in the device's local secret store.
+registration/rotation and stored in the device's local secret store. Re-enabling
+a revoked device requires an explicit admin re-pair and issues a new token.
+
+Revocation and token rotation atomically retire unfinished commands and clear
+advertised tasks. Old tokens cannot poll or submit results; completed history
+remains immutable. Already delivered/running work has an unconfirmed outcome,
+not a successful cancellation. The agent must advertise its allowlist again
+before new commands can be issued.
+
+Local re-pairing stages a separate credential, then atomically publishes its
+config/reference while holding the agent's OS lock. A failure cannot attach a
+new token to the previous hub URL. New credentials isolate old result queues and
+cancellation cutoffs; legacy and allowlist-only updates preserve existing retry
+state. Old local queues are retained, not exported to a replacement pairing.
 
 Administration requires the admin token. Device tokens can only poll/submit
 results for their own registered device. Commands contain an existing local
@@ -50,6 +63,8 @@ device names are sent to the hub, so avoid putting secrets or sensitive paths
 in their names.
 
 The browser token lives only in page memory, not cookies/localStorage/sessionStorage.
+One-time device secrets can be cleared explicitly and are removed at logout;
+an in-flight credential response cannot restore them after the session ends.
 UI data uses `textContent`, not HTML injection. Responses include restrictive
 CSP, no-store, nosniff and framing restrictions. No permissive CORS is enabled.
 Requests and poll responses are bounded; cancellation is not blocked by a full
@@ -67,8 +82,8 @@ only by the proxy. Never expose a cleartext bearer-token service publicly.
 Revocation prevents future authenticated polling/results; it cannot remotely
 stop an already accepted transfer on an offline device. Cancel locally or fence
 the executor. Replacing the admin-token file and restarting the hub rotates the
-admin token. A device-token rotation/re-enrollment UI is not yet implemented;
-retain enrollment secrets and revoke lost devices.
+admin token. Device tokens can be rotated/re-paired from the workbench; upgrade
+both hub and executor and follow [the pairing procedure](hub.md#rotate-or-re-pair-a-device).
 
 ## Data Safety Is Not Distributed Consensus
 

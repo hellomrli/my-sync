@@ -98,6 +98,12 @@ impl Runtime {
         self.secrets.set(&format!("service:{service}"), secret)?;
         Ok(())
     }
+
+    pub fn delete_service_secret(&self, service: &str) -> Result<()> {
+        self.secrets.delete(&format!("service:{service}"))?;
+        Ok(())
+    }
+
     pub fn open(data_dir: Option<PathBuf>) -> Result<Self> {
         let paths = AppPaths::resolve(data_dir)?;
         paths.ensure()?;

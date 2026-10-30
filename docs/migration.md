@@ -118,3 +118,23 @@ The optional hub has its own directory/database and does not replace endpoint
 backups. Back up its admin token and device enrollment records separately.
 Loss of a hub does not stop standalone sync or backup, but loses its command
 history unless restored from a consistent backup.
+
+## Hub Pairing Upgrade
+
+Upgrade both the hub and executor before rotating device tokens or re-pairing a
+revoked node. Existing device IDs and pairings do not need to be recreated. The
+new admin API is additive to protocol v1 and requires no SQLite schema change.
+
+Legacy agents' `service:hub-agent` credential and URL-keyed result queue remain
+readable until the URL or token changes. A changed pairing uses a separate
+credential and a `hub_agent_pairing` document published atomically with its
+configuration. The new agent checks that the credential matches that URL/device;
+it never falls back to a legacy secret when the new reference is present.
+
+Allowlist-only updates retain result retries. Credential changes retain the old
+queue locally but no longer transmit it; old cancellations cannot apply to the
+new pairing. Re-pairing does not clear runtime runs, sync journals or common
+baselines. Check any unconfirmed execution locally before issuing a new command.
+Older binaries do not understand the new credential reference, so downgrading
+only the binary is not a pairing rollback. Keep consistent backups of the entire
+data directory and follow [the rotation procedure](hub.md#rotate-or-re-pair-a-device).

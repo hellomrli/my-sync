@@ -15,6 +15,15 @@ pub struct AgentConfig {
     pub allow_insecure_http: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+struct AgentPairing {
+    id: String,
+}
+
+fn credential_service(pairing: Option<&AgentPairing>) -> String {
+    pairing.map_or_else(|| "hub-agent".into(), |p| format!("hub-agent:{}", p.id))
+}
+
 pub struct Agent {
     runtime: Runtime,
     config: AgentConfig,
@@ -47,13 +56,55 @@ pub fn configure(runtime: &Runtime, mut config: AgentConfig, token: &str) -> Res
             )));
         }
     }
+    config.url = config.url.trim_end_matches('/').to_string();
+    let previous: Option<AgentConfig> = runtime.db.get_document("hub_agent_config", "self")?;
+    let previous_pairing: Option<AgentPairing> =
+        runtime.db.get_document("hub_agent_pairing", "self")?;
+    let previous_service = credential_service(previous_pairing.as_ref());
+    let previous_secret = runtime.service_secret(&previous_service)?;
+    if previous
+        .as_ref()
+        .is_some_and(|old| old.url == config.url && old.device_id == config.device_id)
+        && previous_secret.as_ref().is_some_and(|secret| {
+            secret.get("token") == Some(token)
+                && (previous_pairing.is_none()
+                    || (secret.get("url") == Some(config.url.as_str())
+                        && secret.get("device_id") == Some(config.device_id.as_str())))
+        })
+    {
+        // Allowlist-only edits must keep retrying this pairing's durable results.
+        runtime
+            .db
+            .put_document("hub_agent_config", "self", &config)?;
+        return Ok(());
+    }
+
+    let pairing = AgentPairing {
+        id: ulid::Ulid::new().to_string(),
+    };
+    let service = credential_service(Some(&pairing));
     let mut secret = Secret::new();
     secret.set("token", token);
-    runtime.set_service_secret("hub-agent", &secret)?;
-    config.url = config.url.trim_end_matches('/').to_string();
-    runtime
-        .db
-        .put_document("hub_agent_config", "self", &config)?;
+    secret.set("url", &config.url);
+    secret.set("device_id", &config.device_id);
+    let documents = [
+        ("hub_agent_config", "self", serde_json::to_value(&config)?),
+        ("hub_agent_pairing", "self", serde_json::to_value(&pairing)?),
+    ];
+    // Stage an immutable credential before publishing its config/pointer. A
+    // failed re-pair must not send the new token to the previous hub URL.
+    runtime.set_service_secret(&service, &secret)?;
+    if let Err(error) = runtime.db.put_documents(&documents) {
+        if let Err(cleanup) = runtime.delete_service_secret(&service) {
+            tracing::warn!(%cleanup, "Unable to remove unused agent credential");
+        }
+        return Err(error.into());
+    }
+    if previous_secret.is_some() {
+        if let Err(error) = runtime.delete_service_secret(&previous_service) {
+            tracing::warn!(%error, "Unable to remove superseded agent credential");
+        }
+    }
     Ok(())
 }
 
@@ -104,6 +155,7 @@ impl Agent {
         result
     }
     pub fn load(runtime: Runtime, cancel: CancellationToken) -> Result<Option<Self>> {
+        let lock = runtime.task_lock("hub-agent")?;
         let Some(config) = runtime
             .db
             .get_document::<AgentConfig>("hub_agent_config", "self")?
@@ -114,18 +166,34 @@ impl Agent {
         if config.device_id != runtime.db.device_id()? {
             return Err(Error::Other("Agent belongs to another installation".into()));
         }
-        let token = runtime
-            .service_secret("hub-agent")?
-            .and_then(|secret| secret.get("token").map(str::to_string))
+        let pairing: Option<AgentPairing> = runtime.db.get_document("hub_agent_pairing", "self")?;
+        let secret = runtime
+            .service_secret(&credential_service(pairing.as_ref()))?
+            .ok_or_else(|| Error::Other("Missing hub device credential".into()))?;
+        if pairing.is_some()
+            && (secret.get("url") != Some(config.url.as_str())
+                || secret.get("device_id") != Some(config.device_id.as_str()))
+        {
+            return Err(Error::Other(
+                "Hub credential does not match the local pairing".into(),
+            ));
+        }
+        let token = secret
+            .get("token")
+            .map(str::to_string)
             .ok_or_else(|| Error::Other("Missing hub device token".into()))?;
-        let lock = runtime.task_lock("hub-agent")?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?;
+        // Legacy installations retain their outbox until credentials change.
+        // A new pairing never submits old results or inherits old cancel cutoffs.
         let outbox = format!(
             "agent_outbox:{}",
-            mysync_core::hash::blake3_hex(config.url.as_bytes())
+            pairing.map_or_else(
+                || mysync_core::hash::blake3_hex(config.url.as_bytes()),
+                |pairing| pairing.id,
+            )
         );
         Ok(Some(Self {
             runtime,

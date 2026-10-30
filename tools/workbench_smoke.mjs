@@ -54,10 +54,16 @@ try {
   await page.locator("#enroll-form button").click();
   await page.locator("#enrollment").waitFor({ state: "visible" });
   const enrollment = await page.locator("#enrollment").innerText();
-  const token = enrollment.split("\n")[1].trim();
+  let token = enrollment.split("\n")[1].trim();
   assert(token.length >= 32);
   const unsafeName = '<img src=x onerror="window.injected=true">';
-  await api(`/agent/v1/devices/${device}/poll`, token, { version: 1, tasks: [{ id: task, name: unsafeName, kind: "sync" }] });
+  const advertisement = { version: 1, tasks: [{ id: task, name: unsafeName, kind: "sync" }] };
+  const pollRoute = `/agent/v1/devices/${device}/poll`;
+  async function assertOldTokenRejected(oldToken) {
+    const response = await fetch(`${url}${pollRoute}`, { method: "POST", headers: { Authorization: `Bearer ${oldToken}`, "Content-Type": "application/json" }, body: JSON.stringify(advertisement) });
+    assert.equal(response.status, 401);
+  }
+  await api(pollRoute, token, advertisement);
   await page.locator("#refresh").click();
   await page.locator(".task-title strong").filter({ hasText: unsafeName }).waitFor();
   assert.equal(await page.locator(".task img").count(), 0);
@@ -70,25 +76,91 @@ try {
   await api(`/agent/v1/devices/${device}/result`, token, { id: commands[0].request.id, status: "succeeded", code: "completed", changed_files: 2, conflicts: 1 });
   await page.locator("#refresh").click();
   await page.locator("#commands .status.succeeded").waitFor();
+
+  await page.locator(".task button").nth(1).click();
+  await page.locator("#commands .status.queued").waitFor();
+  const pending = (await api(pollRoute, token, advertisement)).commands[0];
+  await api(`/agent/v1/devices/${device}/result`, token, { id: pending.request.id, status: "running", code: "running", changed_files: 0, conflicts: 0 });
+  await page.locator("#refresh").click();
+  await page.locator("#commands .status.running").waitFor();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "轮换令牌", exact: true }).click();
+  await page.getByRole("heading", { name: "令牌已轮换", exact: true }).waitFor();
+  const oldToken = token;
+  token = (await page.locator("#enrollment").innerText()).split("\n")[1].trim();
+  assert.notEqual(token, oldToken);
+  await assertOldTokenRejected(oldToken);
+  let registered = (await api("/api/devices"))[0];
+  assert.equal(registered.id, device);
+  assert.equal(registered.last_seen, null);
+  assert.deepEqual(registered.tasks, []);
+  const retired = (await api("/api/commands")).find(command => command.request.id === pending.request.id);
+  assert.equal(retired.status, "failed");
+  assert.equal(retired.result.code, "credentials_rotated");
+  await page.getByText("未确认，请检查终端", { exact: true }).waitFor();
+  assert.deepEqual((await api(pollRoute, token, advertisement)).commands, []);
+  await page.locator("#refresh").click();
+  await page.locator(".task-title strong").filter({ hasText: unsafeName }).waitFor();
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
   assert.equal(await page.evaluate(() => window.injected), undefined);
   const output = process.env.MYSYNC_SCREENSHOTS || path.join(temp, "screenshots");
   await mkdir(output, { recursive: true });
-  // Hide the one-time enrollment secret before producing visual evidence.
+  // Remove the one-time secret, rather than only collapsing it for screenshots.
+  await page.locator("#dismiss-enrollment").click();
+  assert.equal(await page.locator("#enrollment").textContent(), "");
   await page.locator(".enroll summary").click();
-  await page.screenshot({ path: path.join(output, "workbench-desktop.png"), fullPage: true });
+  await page.screenshot({ path: path.join(output, "workbench-desktop.png"), fullPage: true, animations: "disabled" });
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.screenshot({ path: path.join(output, "workbench-mobile.png"), fullPage: true });
+  await page.screenshot({ path: path.join(output, "workbench-mobile.png"), fullPage: true, animations: "disabled" });
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "Mobile page overflows horizontally");
   page.once("dialog", dialog => dialog.accept());
   await page.locator(".device .danger").click();
-  await page.locator(".device.offline").waitFor();
+  await page.getByText("已撤销", { exact: true }).waitFor();
   assert.equal((await api("/api/devices"))[0].revoked, true);
+  await assertOldTokenRejected(token);
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "重新配对", exact: true }).click();
+  await page.getByRole("heading", { name: "重新配对令牌", exact: true }).waitFor();
+  const repairedToken = (await page.locator("#enrollment").innerText()).split("\n")[1].trim();
+  assert.notEqual(repairedToken, token);
+  await assertOldTokenRejected(token);
+  token = repairedToken;
+  registered = (await api("/api/devices"))[0];
+  assert.equal(registered.id, device);
+  assert.equal(registered.name, "Browser test node");
+  assert.equal(registered.revoked, false);
+  assert.deepEqual((await api(pollRoute, token, advertisement)).commands, []);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "Pairing token panel overflows on mobile");
+  await page.locator("#dismiss-enrollment").click();
+
+  // A credential response that arrives after logout must not repopulate the DOM.
+  let responseReady, releaseResponse;
+  const received = new Promise(resolve => { responseReady = resolve; });
+  const release = new Promise(resolve => { releaseResponse = resolve; });
+  await page.route("**/api/devices/*/rotate-token", async route => {
+    const response = await route.fetch();
+    responseReady();
+    await release;
+    await route.fulfill({ response });
+  });
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "轮换令牌", exact: true }).click();
+  await received;
   await page.locator("#logout").click();
+  releaseResponse();
+  await page.waitForFunction(() => !document.querySelector(".device-access button").disabled);
   await page.locator("#login").waitFor({ state: "visible" });
-  assert.equal(await page.locator("#enrollment").innerText(), "");
+  assert.equal(await page.locator("#enrollment").textContent(), "");
+  assert.equal(await page.locator("#enrollment-panel").isVisible(), false);
+  await page.locator("#admin-token").fill(admin);
+  await page.locator("#login-form button").click();
+  await page.locator("#workspace").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#enrollment-panel").isVisible(), false);
+  assert.equal(await page.locator(".device").count(), 1);
+  await page.locator("#logout").click();
+  assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
   assert.deepEqual(errors, []);
-  console.log("Workbench browser acceptance passed: login, enrollment, safe rendering, command/results, mobile layout, revocation and logout.");
+  console.log("Workbench browser acceptance passed: enrollment, safe rendering, command/results, token rotation, mobile layout, revocation/re-pairing and in-flight logout isolation.");
 } finally {
   await browser?.close();
   if (hub.exitCode === null) {

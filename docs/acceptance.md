@@ -1,10 +1,11 @@
 # Architecture Evolution Acceptance
 
-Recorded on 2026-10-25 (Asia/Shanghai), against the current working-tree source.
+The architecture baseline was recorded on 2026-10-25 (Asia/Shanghai). Follow-on
+device-pairing acceptance on 2026-10-30 is recorded separately in this document.
 This is development acceptance, not a claim that the old v0.1.0 release assets
 contain these changes or that every cloud/platform has passed production testing.
 
-## Result
+## Architecture Baseline: 2026-10-25
 
 All six milestones in [implementation-plan.md](implementation-plan.md) are
 implemented and have passed the locally available checks. The architecture stays
@@ -36,6 +37,48 @@ Local tooling: Linux x86_64, Rust 1.97.0, Node 24.20.0, pnpm 11.7.0, Python
 directory through `PKG_CONFIG_PATH`. The declared Rust minima (core 1.88,
 desktop 1.90) follow the locked dependency requirements; these minimum compiler
 versions were not independently tested here.
+
+## Device Pairing Follow-On: 2026-10-30
+
+Device token rotation and explicit re-pairing of revoked nodes are implemented
+in the admin API and workbench. Credential changes retire unfinished commands
+atomically, while preserving terminal history and device identity. Delivered work
+is reported as unconfirmed, not successfully cancelled. New local pairings
+isolate prior result queues/cancellation cutoffs and atomically publish their
+credential reference with configuration.
+
+| Check | Observed result on 2026-10-30 |
+| --- | --- |
+| Workspace rustfmt, locked check and strict all-target clippy | Passed |
+| Workspace Rust tests | 101 passed, 0 failed, 0 ignored; doc tests passed |
+| CLI and native FFI library build | Passed |
+| Real HTTP WebDAV and Python ctypes / C ABI acceptance | Passed |
+| Desktop TypeScript and Vite production build | Passed |
+| Workbench browser acceptance at desktop/mobile sizes | Passed in headless Google Chrome with Playwright 1.56.0 |
+| Native Linux Tauri check | Attempted; blocked by missing `javascriptcoregtk-4.1.pc` / JavaScriptCoreGTK 4.1 development library |
+| Android, Windows/macOS and hosted CI/release execution | Not rerun in this follow-on work |
+
+The 10 new Rust tests comprise an atomic document-batch rollback test in
+`crates/mysync-index/src/lib.rs` and nine tests in
+`crates/mysync-hub/tests/pairing.rs`. They cover admin-only/strict rotation,
+old-token rejection, explicit revoked-device reactivation, terminal history and
+other-device isolation, hub restart durability, injected SQLite failures for
+credential/queue updates and local re-pairing, legacy/allowlist-only retry
+compatibility, URL/credential binding, and actual local sync after quarantining
+old results and cancellation cutoffs.
+
+The extended browser script tests rotation/re-pairing, unchanged device identity,
+unconfirmed command outcomes, one-time-secret clearing, and a deliberately
+delayed token response arriving after logout. It verifies that a new session
+cannot display that response, that no browser token storage is used, and that the
+pairing panel fits a 390px mobile viewport. Screenshots remove the secret and
+disable animations for stable visual evidence.
+
+The prior platform-build evidence remains historical, not proof of a successful
+native rebuild on this date. Live cloud accounts and real-device behavior remain
+unverified. Reproduce the new targeted checks with
+`cargo test --locked -p mysync-hub -p mysync-index` and the browser command in
+the Reproduce section; the full workspace/smoke commands remain unchanged.
 
 ## Requirement Evidence
 
@@ -132,12 +175,14 @@ exclusive-access mode, not distributed multi-writer storage.
 strict command schemas, immutable/idempotent commands/results, execution of only
 local allowlisted tasks, redacted durable summaries and result delivery after
 restart. Additional cases cover cancellation with a full run queue and the
-crash gap between acknowledging Running and starting local execution.
+crash gap between acknowledging Running and starting local execution. The
+pairing lifecycle tests are described in the 2026-10-30 follow-on record.
 
 `tools/workbench_smoke.mjs` starts a real CLI hub and tests login, device
 enrollment, safe rendering of an HTML-like task name, preview command creation,
-results, revocation and logout. It checks security response headers, no browser
-storage of the token, no page JavaScript errors, and no page-level horizontal
+results, token rotation, revocation/re-pairing and logout. It checks security
+response headers, no browser storage of the token, no page JavaScript errors,
+and no page-level horizontal
 overflow at a 390px mobile viewport. Desktop and mobile screenshots are produced
 with the one-time enrollment secret hidden.
 
@@ -253,7 +298,7 @@ is not evidence of a passing hosted run or signed production package.
   database reconstruction. Quark uploads over 5 MiB remain unsupported; Xunlei
   retransmits a whole interrupted file.
 - Automatic age-only sync history/tombstone GC, automatic writer failover,
-  multi-admin roles, device-token rotation UI and command-history compaction.
+  multi-admin roles and command-history/retired-pairing-queue compaction.
 
 These boundaries are also in [security.md](security.md), [sync.md](sync.md) and
 [roadmap.md](roadmap.md). Before using valuable data, test an isolated account,

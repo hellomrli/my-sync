@@ -16,7 +16,8 @@
       <div id="workspace" hidden>
         <div class="section-head"><h2>执行节点 <span id="count">00</span></h2><div class="actions"><span id="updated" class="muted"></span><button id="refresh" class="secondary">刷新</button><button id="logout" class="secondary">断开</button></div></div>
         <div id="devices" class="devices"></div>
-        <details class="panel enroll"><summary>+ 配对一个终端</summary><p class="muted">先在终端运行 mysync doctor 获取设备 ID。配对不会授予任务权限；还需在终端本地配置 allowlist。</p><form id="enroll-form" class="enroll-fields"><label>设备 ID<input name="id" required pattern="[0-9A-HJKMNP-TV-Z]{26}" placeholder="26 位设备 ULID"></label><label>终端名称<input name="name" required maxlength="60" placeholder="工作电脑 / 家庭服务器"></label><button>生成设备令牌</button></form><pre id="enrollment" hidden></pre></details>
+        <details class="panel enroll"><summary>+ 配对一个终端</summary><p class="muted">先在终端运行 mysync doctor 获取设备 ID。已有节点请使用卡片上的“轮换令牌”或“重新配对”，无需更换设备 ID。配对不会授予任务权限；还需在终端本地配置 allowlist。</p><form id="enroll-form" class="enroll-fields"><label>设备 ID<input name="id" required pattern="[0-9A-HJKMNP-TV-Z]{26}" placeholder="26 位设备 ULID"></label><label>终端名称<input name="name" required maxlength="60" placeholder="工作电脑 / 家庭服务器"></label><button>生成设备令牌</button></form></details>
+        <section id="enrollment-panel" class="panel" hidden aria-labelledby="enrollment-title"><div class="token-head"><h2 id="enrollment-title">设备配对令牌</h2><button id="dismiss-enrollment" class="secondary" type="button">清除令牌</button></div><p class="muted">仅显示在当前页面，不写入浏览器存储。安全保存后请清除；丢失后需要重新轮换。</p><pre id="enrollment"></pre></section>
         <div class="section-head"><h2>命令记录</h2><span class="muted">持久化 · 不自动转派离线任务</span></div>
         <div class="table-wrap"><table><thead><tr><th>时间</th><th>设备 / 任务</th><th>操作</th><th>状态</th><th>变更 / 冲突</th></tr></thead><tbody id="commands"></tbody></table></div>
       </div>

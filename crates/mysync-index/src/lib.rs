@@ -635,6 +635,23 @@ impl Db {
         Ok(())
     }
 
+    /// Publish related documents together, leaving all prior values intact on failure.
+    pub fn put_documents(&self, documents: &[(&str, &str, serde_json::Value)]) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut statement = tx.prepare(
+                "INSERT INTO documents(kind,id,json) VALUES(?1,?2,?3)
+                 ON CONFLICT(kind,id) DO UPDATE SET json=excluded.json",
+            )?;
+            for (kind, id, value) in documents {
+                statement.execute(params![kind, id, serde_json::to_string(value)?])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get_document<T: serde::de::DeserializeOwned>(
         &self,
         kind: &str,
@@ -996,5 +1013,47 @@ mod tests {
             .get_document::<serde_json::Value>("schedule", "task")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn related_documents_commit_or_roll_back_together() {
+        let db = Db::open_memory().unwrap();
+        db.put_document("config", "self", &serde_json::json!({"value": "old"}))
+            .unwrap();
+        db.conn
+            .lock()
+            .execute_batch(
+                "CREATE TRIGGER fail_pairing BEFORE INSERT ON documents WHEN NEW.kind='pairing'
+                 BEGIN SELECT RAISE(ABORT, 'injected pairing failure'); END;",
+            )
+            .unwrap();
+        let documents = [
+            ("config", "self", serde_json::json!({"value": "new"})),
+            ("pairing", "self", serde_json::json!({"id": "new"})),
+        ];
+        assert!(db.put_documents(&documents).is_err());
+        assert_eq!(
+            db.get_document::<serde_json::Value>("config", "self")
+                .unwrap()
+                .unwrap()["value"],
+            "old"
+        );
+        assert!(db
+            .get_document::<serde_json::Value>("pairing", "self")
+            .unwrap()
+            .is_none());
+        db.conn
+            .lock()
+            .execute_batch("DROP TRIGGER fail_pairing")
+            .unwrap();
+        db.put_documents(&documents).unwrap();
+        for (kind, id, value) in documents {
+            assert_eq!(
+                db.get_document::<serde_json::Value>(kind, id)
+                    .unwrap()
+                    .unwrap(),
+                value
+            );
+        }
     }
 }

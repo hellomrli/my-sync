@@ -25,7 +25,7 @@ export default function HubSettings({ notify }: { notify: Notify }) {
   return <section className="panel stack">
     <h2>可选工作台</h2><p className="muted">不用服务端也能正常同步。工作台仅能运行下方由你授权的任务，不接收网盘凭据、文件内容或本地路径。手机可通过浏览器使用工作台。</p>
     <div className="kv"><span>配对设备 ID</span><code>{device || "…"}</code></div>
-    <p className="muted">先在工作台登记此设备 ID，取得设备令牌。远程地址必须是 HTTPS。桌面打开期间自动轮询；关闭后不会转派任务到另一台设备。</p>
+    <p className="muted">先在工作台登记此设备 ID，取得设备令牌。已有节点可在工作台轮换令牌或重新配对；请先停止轮询，再用新令牌保存本地授权并重新启动，旧命令不会自动重放。远程地址必须是 HTTPS。桌面关闭后不会转派任务到另一台设备。</p>
     <form className="stack" onSubmit={e => { e.preventDefault(); act(async () => { await api.configureAgent(url, token, allowed); setToken(""); notify("ok", "授权已保存，可以启动执行节点"); }); }}>
       <div className="form-grid"><Field label="工作台 URL"><input value={url} onChange={e => setUrl(e.target.value)} required disabled={status?.running} /></Field><Field label="设备令牌（不是管理员令牌）"><input type="password" autoComplete="off" value={token} onChange={e => setToken(e.target.value)} required disabled={status?.running} /></Field></div>
       <div className="stack"><strong>允许远程运行的本地任务</strong>{tasks.map(task => <label className="check" key={task.id}><input type="checkbox" checked={allowed.includes(task.id)} disabled={status?.running} onChange={e => setAllowed(old => e.target.checked ? [...old, task.id] : old.filter(id => id !== task.id))} />{task.name} <code>{task.id}</code></label>)}{!tasks.length && <p className="muted">先创建备份或同步任务，再为它授权。</p>}</div>
