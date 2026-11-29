@@ -1,13 +1,13 @@
 //! WebDAV 适配器：协议标准、可自建，既是通用能力也是引擎的「真网络」验证基准。
 
-use crate::common::{encode_path, http_status_error, parse_http_date};
-use chrono::{DateTime, Utc};
+mod propfind;
+
+use crate::common::{encode_path, http_status_error};
+use chrono::Utc;
 use mysync_core::{
     Capabilities, EntryKind, PResult, ProviderAccount, ProviderError, ProviderKind, RemoteEntry,
     ResumeState, StorageProvider, TransferObserver, UploadFailure, UploadOutcome, UploadTask,
 };
-use quick_xml::events::Event;
-use quick_xml::Reader;
 use reqwest::{Method, RequestBuilder, StatusCode};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,10 +35,7 @@ enum Auth {
 
 pub struct WebdavProvider {
     http: reqwest::Client,
-    /// 去掉末尾 '/' 的服务地址
-    base: String,
-    /// URL 里的路径部分，用于把 PROPFIND 返回的 href 还原成逻辑路径
-    base_path: String,
+    base: url::Url,
     auth: Auth,
 }
 
@@ -59,8 +56,11 @@ pub fn new(
             "WebDAV 地址必须是 http(s)".into(),
         ));
     }
-    let base = endpoint.trim_end_matches('/').to_string();
-    let base_path = parsed.path().trim_end_matches('/').to_string();
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ProviderError::Unsupported(
+            "WebDAV 服务地址不能包含查询串或片段".into(),
+        ));
+    }
 
     let auth = if let Some(token) = secret.get("token") {
         Auth::Bearer(token.to_string())
@@ -75,16 +75,20 @@ pub fn new(
 
     Ok(Arc::new(WebdavProvider {
         http,
-        base,
-        base_path,
+        base: parsed,
         auth,
     }))
 }
 
 impl WebdavProvider {
-    fn url(&self, path: &str) -> String {
-        let normalized = mysync_core::path::normalize_remote(path).unwrap_or_else(|_| "/".into());
-        format!("{}{}", self.base, encode_path(&normalized))
+    fn url(&self, path: &str) -> PResult<String> {
+        let normalized = mysync_core::path::normalize_remote(path)
+            .map_err(|e| ProviderError::Local(e.to_string()))?;
+        Ok(format!(
+            "{}{}",
+            self.base.as_str().trim_end_matches('/'),
+            encode_path(&normalized)
+        ))
     }
 
     fn request(&self, method: Method, url: String) -> RequestBuilder {
@@ -96,31 +100,11 @@ impl WebdavProvider {
         }
     }
 
-    /// href 可能是绝对 URL，也可能是 `/dav/xx` 路径，还可能是百分号编码的。
-    fn href_to_path(&self, href: &str) -> Option<String> {
-        let decoded = percent_encoding::percent_decode_str(href)
-            .decode_utf8_lossy()
-            .to_string();
-        let path = if decoded.starts_with("http://") || decoded.starts_with("https://") {
-            url::Url::parse(&decoded).ok()?.path().to_string()
-        } else {
-            decoded
-        };
-        let path = path.trim_end_matches('/');
-        let base = self.base_path.trim_end_matches('/');
-        let rel = if base.is_empty() {
-            path
-        } else {
-            path.strip_prefix(base).unwrap_or(path)
-        };
-        mysync_core::path::normalize_remote(rel).ok()
-    }
-
-    async fn propfind(&self, path: &str, depth: u8) -> PResult<Vec<DavItem>> {
-        let resp = self
+    async fn propfind(&self, path: &str, depth: u8) -> PResult<(RemoteEntry, Vec<RemoteEntry>)> {
+        let mut resp = self
             .request(
                 Method::from_bytes(b"PROPFIND").expect("method"),
-                self.url(path),
+                self.url(path)?,
             )
             .header("Depth", depth.to_string())
             .header("Content-Type", "application/xml; charset=utf-8")
@@ -130,86 +114,25 @@ impl WebdavProvider {
             .map_err(net_err)?;
 
         let status = resp.status();
-        if status == StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
-        }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             return Err(http_status_error(status.as_u16(), path, &body));
         }
-        let xml = resp.text().await.map_err(net_err)?;
-        self.parse_multistatus(&xml)
-    }
-
-    fn parse_multistatus(&self, xml: &str) -> PResult<Vec<DavItem>> {
-        let mut reader = Reader::from_str(xml);
-        reader.config_mut().trim_text(true);
-
-        let mut items = Vec::new();
-        let mut stack: Vec<String> = Vec::new();
-        let mut item = DavItem::default();
-        let mut in_response = false;
-
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(e)) => {
-                    let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-                    if name == "response" {
-                        in_response = true;
-                        item = DavItem::default();
-                    } else if name == "collection" {
-                        item.is_dir = true;
-                    }
-                    stack.push(name);
-                }
-                Ok(Event::Empty(e)) => {
-                    let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-                    if name == "collection" {
-                        item.is_dir = true;
-                    }
-                }
-                Ok(Event::End(e)) => {
-                    let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-                    stack.pop();
-                    if name == "response" {
-                        if !item.path.is_empty() {
-                            items.push(item.clone());
-                        }
-                        in_response = false;
-                    }
-                }
-                Ok(Event::Text(t)) => {
-                    if !in_response {
-                        continue;
-                    }
-                    let text = t.unescape().unwrap_or_default().to_string();
-                    match stack.last().map(String::as_str) {
-                        Some("href") => {
-                            if let Some(p) = self.href_to_path(text.trim()) {
-                                item.path = p;
-                            }
-                        }
-                        Some("getcontentlength") => {
-                            item.size = text.trim().parse().unwrap_or(0);
-                        }
-                        Some("getlastmodified") => {
-                            item.modified = parse_http_date(text.trim());
-                        }
-                        Some("getetag") => item.etag = Some(text.trim().to_string()),
-                        _ => {}
-                    }
-                }
-                Ok(Event::Eof) => break,
-                Err(e) => {
-                    return Err(ProviderError::remote(
-                        "bad_xml",
-                        format!("WebDAV 响应解析失败: {e}"),
-                    ))
-                }
-                _ => {}
-            }
+        if status != StatusCode::MULTI_STATUS {
+            return Err(propfind::invalid(format!(
+                "{path}: 预期 HTTP 207，收到 {status}"
+            )));
         }
-        Ok(items)
+        const MAX_BYTES: usize = 64 * 1024 * 1024;
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(net_err)? {
+            if chunk.len() > MAX_BYTES - body.len() {
+                return Err(propfind::invalid("PROPFIND 响应超过 64 MiB"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let xml = std::str::from_utf8(&body).map_err(|_| propfind::invalid("响应不是 UTF-8"))?;
+        propfind::parse(&self.base, path, depth, xml)
     }
 
     async fn put_stream(
@@ -275,7 +198,7 @@ impl WebdavProvider {
         &self,
         task: &UploadTask<'_>,
     ) -> std::result::Result<reqwest::Response, UploadFailure> {
-        let url = self.url(task.remote_path);
+        let url = self.url(task.remote_path).map_err(UploadFailure::Failed)?;
         if task.size <= MEMORY_THRESHOLD {
             let data = task
                 .source
@@ -315,15 +238,6 @@ impl WebdavProvider {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct DavItem {
-    path: String,
-    is_dir: bool,
-    size: u64,
-    modified: Option<DateTime<Utc>>,
-    etag: Option<String>,
-}
-
 fn net_err(e: reqwest::Error) -> ProviderError {
     if e.is_timeout() {
         ProviderError::Network("请求超时".into())
@@ -358,42 +272,18 @@ impl StorageProvider for WebdavProvider {
     async fn stat(&self, path: &str) -> PResult<Option<RemoteEntry>> {
         let want = mysync_core::path::normalize_remote(path)
             .map_err(|e| ProviderError::Local(e.to_string()))?;
-        let items = self.propfind(&want, 0).await?;
-        Ok(items
-            .into_iter()
-            .find(|i| i.path == want)
-            .map(|i| RemoteEntry {
-                path: i.path,
-                kind: if i.is_dir {
-                    EntryKind::Dir
-                } else {
-                    EntryKind::File
-                },
-                size: i.size,
-                modified: i.modified,
-                id: None,
-            }))
+        match self.propfind(&want, 0).await {
+            Ok((entry, _)) => Ok(Some(entry)),
+            Err(ProviderError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn list(&self, path: &str) -> PResult<Vec<RemoteEntry>> {
         let want = mysync_core::path::normalize_remote(path)
             .map_err(|e| ProviderError::Local(e.to_string()))?;
-        let items = self.propfind(&want, 1).await?;
-        Ok(items
-            .into_iter()
-            .filter(|i| i.path != want)
-            .map(|i| RemoteEntry {
-                path: i.path,
-                kind: if i.is_dir {
-                    EntryKind::Dir
-                } else {
-                    EntryKind::File
-                },
-                size: i.size,
-                modified: i.modified,
-                id: None,
-            })
-            .collect())
+        let (_, children) = self.propfind(&want, 1).await?;
+        Ok(children)
     }
 
     async fn create_dir(&self, path: &str) -> PResult<()> {
@@ -405,7 +295,7 @@ impl StorageProvider for WebdavProvider {
         let resp = self
             .request(
                 Method::from_bytes(b"MKCOL").expect("method"),
-                self.url(&normalized),
+                self.url(&normalized)?,
             )
             .send()
             .await
@@ -435,7 +325,7 @@ impl StorageProvider for WebdavProvider {
         self.ensure_dir(&mysync_core::path::parent_remote(&path))
             .await?;
         let response = self
-            .request(Method::PUT, self.url(&path))
+            .request(Method::PUT, self.url(&path)?)
             .header("If-None-Match", "*")
             .body(data.to_vec())
             .send()
@@ -456,7 +346,7 @@ impl StorageProvider for WebdavProvider {
         let normalized = mysync_core::path::normalize_remote(path)
             .map_err(|e| ProviderError::Local(e.to_string()))?;
         let resp = self
-            .request(Method::DELETE, self.url(&normalized))
+            .request(Method::DELETE, self.url(&normalized)?)
             .send()
             .await
             .map_err(net_err)?;
@@ -476,9 +366,9 @@ impl StorageProvider for WebdavProvider {
         let resp = self
             .request(
                 Method::from_bytes(b"MOVE").expect("method"),
-                self.url(&from),
+                self.url(&from)?,
             )
-            .header("Destination", self.url(&to))
+            .header("Destination", self.url(&to)?)
             .header("Overwrite", "T")
             .send()
             .await
@@ -497,8 +387,8 @@ impl StorageProvider for WebdavProvider {
 
     async fn rename_no_replace(&self, from: &str, to: &str) -> PResult<()> {
         let resp = self
-            .request(Method::from_bytes(b"MOVE").unwrap(), self.url(from))
-            .header("Destination", self.url(to))
+            .request(Method::from_bytes(b"MOVE").unwrap(), self.url(from)?)
+            .header("Destination", self.url(to)?)
             .header("Overwrite", "F")
             .send()
             .await
@@ -524,9 +414,9 @@ impl StorageProvider for WebdavProvider {
         let resp = self
             .request(
                 Method::from_bytes(b"COPY").expect("method"),
-                self.url(&from),
+                self.url(&from)?,
             )
-            .header("Destination", self.url(&to))
+            .header("Destination", self.url(&to)?)
             .header("Overwrite", "T")
             .send()
             .await
@@ -589,7 +479,7 @@ impl StorageProvider for WebdavProvider {
         let normalized = mysync_core::path::normalize_remote(path)
             .map_err(|e| ProviderError::Local(e.to_string()))?;
         let resp = self
-            .request(Method::GET, self.url(&normalized))
+            .request(Method::GET, self.url(&normalized)?)
             .send()
             .await
             .map_err(net_err)?;
@@ -637,44 +527,5 @@ impl StorageProvider for WebdavProvider {
             .await
             .map_err(|e| ProviderError::Local(e.to_string()))?;
         Ok(written)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn provider() -> WebdavProvider {
-        WebdavProvider {
-            http: reqwest::Client::new(),
-            base: "https://dav.example.com/dav".into(),
-            base_path: "/dav".into(),
-            auth: Auth::None,
-        }
-    }
-
-    #[test]
-    fn parses_multistatus() {
-        let xml = r#"<?xml version="1.0"?>
-        <d:multistatus xmlns:d="DAV:">
-          <d:response>
-            <d:href>/dav/backup/</d:href>
-            <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
-          </d:response>
-          <d:response>
-            <d:href>/dav/backup/a%20b.txt</d:href>
-            <d:propstat><d:prop>
-              <d:resourcetype/><d:getcontentlength>12</d:getcontentlength>
-              <d:getlastmodified>Wed, 21 Oct 2015 07:28:00 GMT</d:getlastmodified>
-            </d:prop></d:propstat>
-          </d:response>
-        </d:multistatus>"#;
-        let items = provider().parse_multistatus(xml).unwrap();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].path, "/backup");
-        assert!(items[0].is_dir);
-        assert_eq!(items[1].path, "/backup/a b.txt");
-        assert_eq!(items[1].size, 12);
-        assert!(items[1].modified.is_some());
     }
 }

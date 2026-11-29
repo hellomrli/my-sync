@@ -1,7 +1,7 @@
 # Architecture Evolution Acceptance
 
 The architecture baseline was recorded on 2026-10-25 (Asia/Shanghai). Follow-on
-device-pairing acceptance on 2026-10-30 is recorded separately in this document.
+checks are recorded separately by date in this document.
 This is development acceptance, not a claim that the old v0.1.0 release assets
 contain these changes or that every cloud/platform has passed production testing.
 
@@ -80,6 +80,18 @@ unverified. Reproduce the new targeted checks with
 `cargo test --locked -p mysync-hub -p mysync-index` and the browser command in
 the Reproduce section; the full workspace/smoke commands remain unchanged.
 
+## Deletion Safety Follow-On: 2026-11-29
+
+Using the real CLI and local HTTP WebDAV fixture, a 404 while listing a nested
+directory previously produced a successful sync reporting one deletion despite
+the file still existing on both sides at scan time. The regression now requires
+a failed run with both files and the last committed baseline intact. It also
+checks that genuine deletions still propagate and are archived in both directions.
+
+On Linux, all 107 workspace tests, strict all-target Clippy, rustfmt, locked
+CLI/FFI builds, and both the WebDAV and C ABI smoke tests passed. No commercial
+cloud accounts, desktop installations or Android devices were tested in this pass.
+
 ## Requirement Evidence
 
 ### 1. Backup Reliability
@@ -150,7 +162,7 @@ or databases into concurrent executors.
 
 ### 4. Sync Semantics
 
-`crates/mysync-sync/tests/sync.rs` has 12 integration tests covering:
+`crates/mysync-sync/tests/sync.rs` has integration tests covering:
 
 - Bidirectional creation/edit/deletion, common baselines and tombstones.
 - Edit/edit conflicts preserving both revisions and edit winning over delete.
@@ -162,9 +174,15 @@ or databases into concurrent executors.
 - Missing/replaced roots, symlinks and incomplete scans not authorizing deletion.
 - Root replacement during enumeration not creating a false empty snapshot.
 - Case/type collisions failing before user-file mutation.
+- A source file reappearing after planning or while a journal is pending, without deleting the other copy.
+- Missing or wrong archive contents preventing acknowledgment of a delete/replace, retaining staged bytes until recovery.
 
 The WebDAV HTTP test additionally runs bidirectional local/cloud edits and
-archived deletion through the real CLI and provider implementation. The fixture
+archived deletion through the real CLI and provider implementation. After a
+successful sync it injects a directory 404, a non-DAV success response, a
+truncated 207, and a well-formed listing that omits a still-readable file.
+Each must fail without removing either copy, committing a baseline, or leaving
+a new journal or writer lock. A subsequent valid sync must still work. The fixture
 implements conditional create and no-clobber MOVE; this does not certify every
 commercial WebDAV server's implementation. Non-atomic providers remain explicit
 exclusive-access mode, not distributed multi-writer storage.

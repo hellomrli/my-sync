@@ -17,6 +17,8 @@ class WebDAV:
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.fail_puts = 0
+        self.next_list_response = {}
+        self.absolute_hrefs = False
         fixture = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -68,6 +70,11 @@ class WebDAV:
                     return
                 with fixture.lock:
                     target = self.target()
+                    if self.headers.get("Depth") == "1":
+                        response = fixture.next_list_response.pop(target, None)
+                        if response is not None:
+                            self.reply(*response, content_type="application/xml")
+                            return
                     if not target.exists():
                         self.reply(404)
                         return
@@ -75,8 +82,9 @@ class WebDAV:
                     if self.headers.get("Depth") != "0" and target.is_dir():
                         items.extend(sorted(target.iterdir()))
                     responses = []
+                    prefix = fixture.url if fixture.absolute_hrefs else "/dav"
                     for item in items:
-                        href = "/dav/" + quote(item.relative_to(fixture.root).as_posix())
+                        href = prefix if item == fixture.root else prefix + "/" + quote(item.relative_to(fixture.root).as_posix())
                         directory = item.is_dir()
                         if directory:
                             href += "/"

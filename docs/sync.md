@@ -93,8 +93,18 @@ runtime-data/
 
 The engine journals operations before mutation. Every operation has an expected
 old revision, desired new revision and unique archival/publication location.
-An archive is verified before a replacement is published. Publication does not
-overwrite a target that appeared since the scan. After applying operations, the
+If a scan implies a deletion, preview and execution look up that path on the
+source endpoint before accepting the plan, including outstanding deletions in
+a pending journal. The engine checks again just before archiving the target.
+If the source file is present or the lookup fails, it does not propagate that
+deletion. This catches a listing that omits a file still visible by direct lookup;
+it is not an atomic snapshot across endpoints.
+
+An archive is verified before a replacement is published. On replay, finding
+the desired target contents (or no target after a deletion) is not sufficient
+to acknowledge an operation that had a previous revision: its archive must
+also match. Otherwise the journal and staged bytes are kept for recovery.
+Publication does not overwrite a target that appeared since the scan. After applying operations, the
 engine verifies the changed paths, writes/verifies immutable baseline copies on
 both endpoints, then atomically commits the local baseline and removes the
 journal. An ambiguous response can be retried without blindly overwriting data.

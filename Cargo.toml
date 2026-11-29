@@ -51,7 +51,7 @@ base64 = "0.22"
 rand = "0.8"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
-quick-xml = "0.37"
+roxmltree = "0.20"
 rusqlite = { version = "0.32", features = ["bundled"] }
 walkdir = "2"
 globset = "0.4"

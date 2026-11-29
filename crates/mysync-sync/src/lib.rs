@@ -116,6 +116,26 @@ struct Relationship {
     right_replica: String,
 }
 
+async fn check_deletion_source(
+    op: &Operation,
+    endpoints: &[Storage],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if op.after.is_none() {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let source = &endpoints[if op.side == Side::Left { 1 } else { 0 }];
+        if source.exists(&op.path).await? {
+            return Err(Error::Other(format!(
+                "Deletion source still exists: {}; refusing to remove the other copy",
+                op.path
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl SyncEngine {
     pub async fn run(
         &self,
@@ -330,6 +350,9 @@ impl SyncEngine {
                 .unwrap_or_else(|| Baseline::empty(&task.id));
             plan::plan(task, &baseline, &left, &right)?
         };
+        for op in &journal.operations[journal.next..] {
+            check_deletion_source(op, endpoints, &opts.cancel).await?;
+        }
         let copied = journal
             .operations
             .iter()
@@ -376,8 +399,7 @@ impl SyncEngine {
             }
             let op = &journal.operations[journal.next];
             path::portable(&op.path)?;
-            let target = &endpoints[if op.side == Side::Left { 0 } else { 1 }];
-            self.apply(task, op, target, spool, &opts.cancel).await?;
+            self.apply(task, op, endpoints, spool, &opts.cancel).await?;
             sink.emit(Event::FileFinished {
                 job_id: task.id.clone(),
                 path: op.path.clone(),
@@ -435,16 +457,25 @@ impl SyncEngine {
         &self,
         task: &SyncTask,
         op: &Operation,
-        target: &Storage,
+        endpoints: &[Storage],
         spool: &std::path::Path,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        let target = &endpoints[if op.side == Side::Left { 0 } else { 1 }];
         let current = target.capture(&op.path, spool, cancel).await?;
+        let archive = format!("{META}/archives/{}/{}/{}", task.id, op.id, op.path);
         if current == op.after {
+            if op.before.is_some() && target.capture(&archive, spool, cancel).await? != op.before {
+                return Err(Error::Other(format!("Target already changed without a verified archive: {}; retain pending data and replan explicitly", op.path)));
+            }
             return Ok(());
         }
-        let archive = format!("{META}/archives/{}/{}/{}", task.id, op.id, op.path);
         let archived = target.capture(&archive, spool, cancel).await?;
+        if archived.is_some() && archived != op.before {
+            return Err(Error::Other(format!(
+                "Archive differs from the expected revision: {archive}"
+            )));
+        }
         if current != op.before && !(current.is_none() && archived == op.before) {
             return Err(Error::Other(format!(
                 "Journal precondition changed: {}; retain pending data and replan explicitly",
@@ -464,6 +495,7 @@ impl SyncEngine {
             } else {
                 archive
             };
+            check_deletion_source(op, endpoints, cancel).await?;
             target
                 .archive(&op.path, &archive, task.exclusive_access)
                 .await?;

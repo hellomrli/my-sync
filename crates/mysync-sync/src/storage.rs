@@ -73,6 +73,16 @@ impl Storage {
         Ok(())
     }
 
+    pub async fn exists(&self, relative: &str) -> Result<bool> {
+        Ok(match self {
+            Self::Local { cap, .. } => cap.open_file(relative)?.is_some(),
+            Self::Cloud { root, provider } => provider
+                .stat(&path::join_remote(root, relative)?)
+                .await?
+                .is_some(),
+        })
+    }
+
     pub async fn read_json<T: DeserializeOwned>(
         &self,
         relative: &str,

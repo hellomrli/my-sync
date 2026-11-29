@@ -18,6 +18,16 @@ struct Harness {
     task: SyncTask,
 }
 
+struct OnPlan<Callback>(Callback);
+
+impl<Callback: Fn() + Send + Sync> mysync_core::EventSink for OnPlan<Callback> {
+    fn emit(&self, event: mysync_core::Event) {
+        if matches!(event, mysync_core::Event::PlanReady { .. }) {
+            (self.0)();
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn replacing_root_during_scan_cannot_delete_the_other_replica() {
@@ -39,21 +49,7 @@ async fn replacing_root_during_scan_cannot_delete_the_other_replica() {
     let h = Harness::new().await;
     h.write("keep", "valuable data");
     h.run().await.unwrap();
-    let engine = SyncEngine {
-        db: h.db.clone(),
-        data_dir: h.temp.path().join("state"),
-    };
-    let providers = BTreeMap::from([(
-        "remote".into(),
-        h.remote.clone() as Arc<dyn StorageProvider>,
-    )]);
-    engine
-        .run(
-            &h.task,
-            &providers,
-            SyncOptions::default(),
-            Arc::new(ReplaceRoot(h.local(""))),
-        )
+    h.run_with_sink(SyncOptions::default(), Arc::new(ReplaceRoot(h.local(""))))
         .await
         .unwrap();
     assert_eq!(h.remote.read("/sync/keep").unwrap(), b"valuable data");
@@ -120,15 +116,20 @@ impl Harness {
         &self,
         options: SyncOptions,
     ) -> mysync_sync::Result<mysync_sync::model::SyncReport> {
+        self.run_with_sink(options, Arc::new(NoopSink)).await
+    }
+    async fn run_with_sink(
+        &self,
+        options: SyncOptions,
+        sink: Arc<dyn mysync_core::EventSink>,
+    ) -> mysync_sync::Result<mysync_sync::model::SyncReport> {
         let engine = SyncEngine {
             db: self.db.clone(),
             data_dir: self.temp.path().join("state"),
         };
         let mut providers: BTreeMap<String, Arc<dyn StorageProvider>> = BTreeMap::new();
         providers.insert("remote".into(), self.remote.clone());
-        engine
-            .run(&self.task, &providers, options, Arc::new(NoopSink))
-            .await
+        engine.run(&self.task, &providers, options, sink).await
     }
 }
 
@@ -206,6 +207,111 @@ async fn interrupted_publication_replays_durable_journal() {
         .get_document::<Journal>("sync_journal", &h.task.id)
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn journal_replay_does_not_propagate_a_deletion_undone_while_offline() {
+    let h = Harness::new().await;
+    h.write("z", "original");
+    let generation = h.run().await.unwrap().generation;
+    std::fs::remove_file(h.local("z")).unwrap();
+    h.write("a", "new");
+    h.remote.fail_uploads.store(1, Ordering::Relaxed);
+    assert!(h.run().await.is_err());
+    h.write("z", "reappeared");
+    for dry_run in [true, false] {
+        let error = h
+            .run_options(SyncOptions {
+                dry_run,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Deletion source still exists"));
+        assert!(!h.remote.exists("/sync/a"));
+        assert_eq!(h.remote.read("/sync/z").unwrap(), b"original");
+        assert_eq!(std::fs::read(h.local("z")).unwrap(), b"reappeared");
+        assert_eq!(
+            h.db.get_document::<Baseline>("sync_baseline", &h.task.id)
+                .unwrap()
+                .unwrap()
+                .generation,
+            generation
+        );
+        assert!(h
+            .db
+            .get_document::<Journal>("sync_journal", &h.task.id)
+            .unwrap()
+            .is_some());
+    }
+}
+
+#[tokio::test]
+async fn source_reappearing_after_planning_is_checked_before_archiving() {
+    let h = Harness::new().await;
+    h.write("a", "original");
+    h.run().await.unwrap();
+    let source = h.local("a");
+    std::fs::remove_file(&source).unwrap();
+    let restore_source = OnPlan(move || std::fs::write(&source, b"new edit").unwrap());
+    let error = h
+        .run_with_sink(SyncOptions::default(), Arc::new(restore_source))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Deletion source still exists"));
+    assert_eq!(h.remote.read("/sync/a").unwrap(), b"original");
+    assert_eq!(std::fs::read(h.local("a")).unwrap(), b"new edit");
+}
+
+#[tokio::test]
+async fn an_already_deleted_or_replaced_target_needs_a_verified_archive() {
+    for replacement in [None, Some("updated")] {
+        let h = Harness::new().await;
+        h.write("a", "original");
+        let generation = h.run().await.unwrap().generation;
+        match replacement {
+            Some(content) => h.remote.seed("/sync/a", content.as_bytes().to_vec()),
+            None => h.remote.delete("/sync/a").await.unwrap(),
+        }
+        let target = h.local("a");
+        let change_target = OnPlan(move || match replacement {
+            Some(content) => std::fs::write(&target, content).unwrap(),
+            None => std::fs::remove_file(&target).unwrap(),
+        });
+        let error = h
+            .run_with_sink(SyncOptions::default(), Arc::new(change_target))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("without a verified archive"));
+        let journal: Journal =
+            h.db.get_document("sync_journal", &h.task.id)
+                .unwrap()
+                .unwrap();
+        let op = &journal.operations[journal.next];
+        let staged = h
+            .temp
+            .path()
+            .join("state/sync-staging")
+            .join(&h.task.id)
+            .join(&op.before.as_ref().unwrap().hash);
+        assert_eq!(std::fs::read(staged).unwrap(), b"original");
+        let archive = format!(".mysync-sync/archives/{}/{}/a", h.task.id, op.id);
+        h.write(&archive, "mismatch");
+        assert!(h.run().await.is_err());
+        assert_eq!(
+            h.db.get_document::<Baseline>("sync_baseline", &h.task.id)
+                .unwrap()
+                .unwrap()
+                .generation,
+            generation
+        );
+        h.write(&archive, "original");
+        assert!(h.run().await.unwrap().recovered);
+        assert_eq!(
+            std::fs::read_to_string(h.local("a")).ok().as_deref(),
+            replacement
+        );
+    }
 }
 
 #[tokio::test]
