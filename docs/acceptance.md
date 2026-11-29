@@ -294,12 +294,17 @@ Omit `mysyncAbis` only after building all three supported JNI ABIs. The Gradle
 
 `.github/workflows/ci.yml` configures Linux and Windows core/FFI/WebDAV checks,
 Linux strict linting and browser acceptance, frontend/native desktop checks,
-and an ARM64 JNI plus Kotlin APK build. `.github/workflows/release.yml` gates
-publication on core/HTTP/FFI acceptance and retains platform packaging jobs.
+and an ARM64 JNI plus Kotlin APK build. CI screenshots and the CI-only APK are
+optional downloads; a storage quota error does not skip the tests or APK build.
 
-These workflows were parsed and actionlint-checked here. They have **not** been
-executed on GitHub Actions in this task. Configuring a Windows/macOS/release job
-is not evidence of a passing hosted run or signed production package.
+`.github/workflows/release.yml` builds the pushed tag (or an existing tag
+chosen by `workflow_dispatch`), pins all jobs to its commit, and uploads the
+seven packages directly to a draft GitHub Release. Only after both platform
+acceptance gates and every build/upload pass does it check the exact asset set,
+attach `SHA256SUMS` and publish. A failed run leaves the release unpublished;
+retry with the same tag, not a moved tag. Published releases are not replaced.
+Check the hosted run for a specific tag; build success does not imply signing,
+notarization or manual installation testing.
 
 ## Explicitly Unverified Or Deferred
 

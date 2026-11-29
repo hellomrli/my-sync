@@ -6,19 +6,62 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "版本号（不带 v，必须与源码版本一致）"
+        description: "已推送的版本标签（不带 v，构建该标签的源码）"
         required: true
         default: "0.2.0-beta.2"
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
+  GH_REPO: ${{ github.repository }}
 
 jobs:
+  prepare:
+    name: 校验标签并准备 Release 草稿
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.metadata.outputs.tag }}
+      sha: ${{ steps.metadata.outputs.sha }}
+      prerelease: ${{ steps.metadata.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/v{0}', inputs.version) || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve tagged source
+        id: metadata
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          python tools/check_versions.py
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Prepare draft without replacing a published release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.metadata.outputs.tag }}
+          SOURCE_SHA: ${{ steps.metadata.outputs.sha }}
+          PRERELEASE: ${{ steps.metadata.outputs.prerelease }}
+        run: |
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            test "$draft" = true || { echo "Release already published: $TAG"; exit 1; }
+          else
+            notes="docs/releases/$TAG.md"
+            if [ -f "$notes" ]; then args=(--notes-file "$notes"); else args=(--generate-notes); fi
+            gh release create "$TAG" --verify-tag --target "$SOURCE_SHA" --title "MySync $TAG" \
+              --draft --prerelease="$PRERELEASE" "${args[@]}"
+          fi
+
   tests:
     name: Release acceptance gate (${{ matrix.os }})
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -26,6 +69,8 @@ jobs:
         os: [ubuntu-24.04, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -45,6 +90,7 @@ jobs:
 
   cli:
     name: CLI · ${{ matrix.name }}
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -64,6 +110,8 @@ jobs:
             archive: mysync-macos-arm64.tar.gz
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -83,14 +131,19 @@ jobs:
           else
             tar -czf "${{ matrix.archive }}" -C out .
           fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cli-${{ matrix.name }}
-          path: ${{ matrix.archive }}
-          if-no-files-found: error
+      - name: Upload CLI to draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh release upload "$TAG" "$ARCHIVE" --clobber
 
   desktop:
     name: 桌面端 · ${{ matrix.name }}
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -110,6 +163,8 @@ jobs:
             artifact: apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - name: 安装 Linux 系统依赖
         if: matrix.os == 'ubuntu-24.04'
         run: |
@@ -134,17 +189,26 @@ jobs:
       - name: 打包桌面端
         working-directory: apps/desktop
         run: pnpm tauri build --bundles ${{ matrix.bundles }} -- --locked
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desktop-${{ matrix.name }}
-          path: ${{ matrix.artifact }}
-          if-no-files-found: error
+      - name: Upload installer to draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          shopt -s nullglob
+          packages=(${{ matrix.artifact }})
+          test "${#packages[@]}" -eq 1
+          gh release upload "$TAG" "${packages[0]}" --clobber
 
   android:
     name: Android APK
+    needs: prepare
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -180,56 +244,36 @@ jobs:
       - name: 构建 APK
         working-directory: apps/android
         run: ./gradlew assembleDebug --no-daemon --stacktrace
-      - uses: actions/upload-artifact@v4
-        with:
-          name: android-apk
-          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+      - name: Upload APK to draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh release upload "$TAG" apps/android/app/build/outputs/apk/debug/app-debug.apk --clobber
 
   release:
     name: 发布 Release
-    needs: [tests, cli, desktop, android]
+    needs: [prepare, tests, cli, desktop, android]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Resolve release metadata
-        id: metadata
-        env:
-          REQUESTED_VERSION: ${{ inputs.version }}
-        run: python tools/check_versions.py
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-      - name: Generate checksums
-        working-directory: artifacts
-        run: |
-          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' \
-            | sort -z | xargs -0 sha256sum > SHA256SUMS
-          sha256sum --check SHA256SUMS
-          ls -lh
-      - name: 上传全部产物后发布 Release
+      - name: Verify all draft assets and publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.metadata.outputs.tag }}
-          PRERELEASE: ${{ steps.metadata.outputs.prerelease }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.sha }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true \
-              || { echo "Refusing to replace an already published release"; exit 1; }
-          else
-            NOTES="docs/releases/$TAG.md"
-            if [ -f "$NOTES" ]; then NOTES_ARGS=(--notes-file "$NOTES"); else NOTES_ARGS=(--generate-notes); fi
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" --title "MySync $TAG" --draft \
-              --prerelease="$PRERELEASE" "${NOTES_ARGS[@]}"
-          fi
-          find artifacts -type f -print0 | while IFS= read -r -d '' f; do
-            echo "上传 $f"
-            gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber
-          done
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --draft=false --prerelease="$PRERELEASE"
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$SOURCE_SHA"
+          mkdir artifacts && cd artifacts
+          gh release download "$TAG"
+          version="${TAG#v}"
+          files=(app-debug.apk mysync-linux-x86_64.tar.gz mysync-macos-arm64.tar.gz mysync-windows-x86_64.zip
+                 "MySync_${version}_amd64.deb" "MySync_${version}_aarch64.dmg" "MySync_${version}_x64-setup.exe")
+          diff -u <(printf '%s\n' "${files[@]}" | sort) <(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort)
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --clobber
+          gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE"

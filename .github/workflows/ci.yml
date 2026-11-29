@@ -52,8 +52,10 @@ jobs:
           "$RUNNER_TEMP/mysync-browser/node_modules/.bin/playwright" install --with-deps chromium
           PLAYWRIGHT_MODULE="$RUNNER_TEMP/mysync-browser/node_modules/playwright/index.mjs" \
           MYSYNC_SCREENSHOTS="$RUNNER_TEMP/mysync-screenshots" node tools/workbench_smoke.mjs
-      - uses: actions/upload-artifact@v4
+      - name: Save optional browser screenshots
+        uses: actions/upload-artifact@v4
         if: always() && runner.os == 'Linux'
+        continue-on-error: true
         with:
           name: workbench-screenshots
           path: ${{ runner.temp }}/mysync-screenshots
@@ -135,8 +137,12 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Build APK
         working-directory: apps/android
-        run: ./gradlew assembleDebug -PmysyncAbis=arm64-v8a --no-daemon --stacktrace
-      - uses: actions/upload-artifact@v4
+        run: |
+          ./gradlew assembleDebug -PmysyncAbis=arm64-v8a --no-daemon --stacktrace
+          test -s app/build/outputs/apk/debug/app-debug.apk
+      - name: Save optional CI APK
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: android-arm64-debug
           path: apps/android/app/build/outputs/apk/debug/app-debug.apk
