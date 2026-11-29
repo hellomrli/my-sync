@@ -50,12 +50,13 @@ jobs:
           SOURCE_SHA: ${{ steps.metadata.outputs.sha }}
           PRERELEASE: ${{ steps.metadata.outputs.prerelease }}
         run: |
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$SOURCE_SHA"
           if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             test "$draft" = true || { echo "Release already published: $TAG"; exit 1; }
           else
             notes="docs/releases/$TAG.md"
             if [ -f "$notes" ]; then args=(--notes-file "$notes"); else args=(--generate-notes); fi
-            gh release create "$TAG" --verify-tag --target "$SOURCE_SHA" --title "MySync $TAG" \
+            gh release create "$TAG" --verify-tag --title "MySync $TAG" \
               --draft --prerelease="$PRERELEASE" "${args[@]}"
           fi
 
