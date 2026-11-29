@@ -7,7 +7,7 @@
 
 > 当前为开发版本。内存提供方、本地 HTTP WebDAV、FFI、前端及平台构建有自动化验收；
 > 真实网盘账号、Android 真机后台与各平台安装包仍需实测。具体证据和边界见 [验收记录](docs/acceptance.md)。
-> 新测试版：[`v0.2.0-beta.1`](https://github.com/hellomrli/my-sync/releases/tag/v0.2.0-beta.1)，包含当前架构演进与设备令牌轮换。
+> 新测试版：[`v0.2.0-beta.2`](https://github.com/hellomrli/my-sync/releases/tag/v0.2.0-beta.2)，修复 WebDAV 目录读取异常可能导致的误删，并加强中断恢复时的归档校验。
 > 原 `v0.1.0` 不包含这些更新；升级前请备份完整数据目录并停止旧执行进程。
 
 ## 先选对模式

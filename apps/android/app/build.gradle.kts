@@ -20,8 +20,8 @@ android {
         applicationId = "app.mysync"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0-beta.1"
+        versionCode = 3
+        versionName = "0.2.0-beta.2"
 
         ndk {
             // 与 cargo-ndk 产出的 ABI 保持一致
