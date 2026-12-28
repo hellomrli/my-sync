@@ -22,7 +22,7 @@ use mysync_core::{
 use reqwest::header::{HeaderValue, LOCATION};
 use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,6 +46,8 @@ const DEFAULT_MIME: &str = "application/octet-stream";
 const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 /// 列表分页大小（Drive 上限 1000）。
 const PAGE_SIZE: &str = "1000";
+/// 单目录列举上限；达到上限说明列表不完整，必须报错而不是返回部分结果。
+const MAX_LIST_ENTRIES: usize = 1_000_000;
 /// 列表 / 详情用到的字段集合，避免 Drive 返回整份元数据。
 const LIST_FIELDS: &str = "nextPageToken,files(id,name,mimeType,size,modifiedTime)";
 const FILE_FIELDS: &str = "id,name,size,modifiedTime,mimeType";
@@ -398,48 +400,35 @@ impl GdriveProvider {
     }
 
     /// 列出某目录下的全部子项（自动翻页）。
+    /// 任一页失败（含中途 404）、游标重复或达到上限时返回错误，
+    /// 不把已经收到的部分条目当作完整列表。
     async fn list_raw(&self, parent_id: &str) -> PResult<Vec<Value>> {
         let q = format!("'{parent_id}' in parents and trashed=false");
-        let mut out: Vec<Value> = Vec::new();
-        let mut page_token: Option<String> = None;
-        loop {
-            let request_token = page_token.clone();
-            let resp = self
-                .send_authed(|access| {
-                    let mut builder = self
-                        .http
-                        .get(format!("{API_BASE}/files"))
-                        .bearer_auth(access)
-                        .query(&[
-                            ("q", q.as_str()),
-                            ("fields", LIST_FIELDS),
-                            ("pageSize", PAGE_SIZE),
-                        ]);
-                    if let Some(token) = &request_token {
-                        builder = builder.query(&[("pageToken", token.as_str())]);
-                    }
-                    builder
-                })
-                .await?;
-            if resp.status() == StatusCode::NOT_FOUND {
-                // 目录在翻页途中被删了：已拿到的部分照旧返回
-                return Ok(out);
+        collect_pages(parent_id, |page_token| {
+            let q = q.clone();
+            async move {
+                let resp = self
+                    .send_authed(|access| {
+                        let mut builder = self
+                            .http
+                            .get(format!("{API_BASE}/files"))
+                            .bearer_auth(access)
+                            .query(&[
+                                ("q", q.as_str()),
+                                ("fields", LIST_FIELDS),
+                                ("pageSize", PAGE_SIZE),
+                            ]);
+                        if let Some(token) = &page_token {
+                            builder = builder.query(&[("pageToken", token.as_str())]);
+                        }
+                        builder
+                    })
+                    .await?;
+                // 中途 404 等 HTTP 错误经 `?` 向上传播，不能返回已收到的部分条目。
+                parse_json_response(resp, parent_id).await
             }
-            let value = parse_json_response(resp, parent_id).await?;
-            if let Some(files) = value.get("files").and_then(Value::as_array) {
-                out.extend(files.iter().cloned());
-            }
-            let next = value
-                .get("nextPageToken")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            // nextPageToken 不变 = 服务端异常，防御死循环
-            if next.is_none() || next.as_ref() == page_token.as_ref() || out.len() >= 1_000_000 {
-                break;
-            }
-            page_token = next;
-        }
-        Ok(out)
+        })
+        .await
     }
 
     /// 按 ID 删除单个条目；404 视为已删除（幂等）。
@@ -1234,6 +1223,50 @@ fn snippet(body: &str, limit: usize) -> String {
     body.chars().take(limit).collect()
 }
 
+/// 逐页收集 Drive 列表。任一页失败、游标重复（含循环）或达到上限均返回错误，
+/// 绝不用已收到的部分条目冒充完整目录列表。
+async fn collect_pages<F, Fut>(parent_id: &str, mut fetch: F) -> PResult<Vec<Value>>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = PResult<Value>>,
+{
+    let mut out: Vec<Value> = Vec::new();
+    let mut page_token: Option<String> = None;
+    let mut seen_tokens: HashSet<String> = HashSet::new();
+    loop {
+        let value = fetch(page_token.clone()).await?;
+        if let Some(files) = value.get("files").and_then(Value::as_array) {
+            out.extend(files.iter().cloned());
+        }
+        let next = value
+            .get("nextPageToken")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let Some(next) = next else {
+            return Ok(out);
+        };
+        // 游标没变，或回到更早用过的游标 = 服务端异常，列表不完整。
+        if page_token.as_deref() == Some(next.as_str()) || !seen_tokens.insert(next.clone()) {
+            return Err(ProviderError::remote(
+                "incomplete_listing",
+                format!(
+                    "Google Drive 目录 {parent_id} 返回重复分页游标，只收到 {} 条，列表不完整",
+                    out.len()
+                ),
+            ));
+        }
+        if out.len() >= MAX_LIST_ENTRIES {
+            return Err(ProviderError::remote(
+                "too_many_entries",
+                format!(
+                    "Google Drive 目录 {parent_id} 条目达到 {MAX_LIST_ENTRIES} 上限，列表不完整"
+                ),
+            ));
+        }
+        page_token = Some(next);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,5 +1327,94 @@ mod tests {
             Some("https://upload.example/session")
         );
         assert!(resume.upload_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn pagination_failure_does_not_return_partial_listing() {
+        let result = collect_pages("dir-1", |token: Option<String>| async move {
+            match token.as_deref() {
+                None => Ok(json!({
+                    "files": [{"id": "a", "name": "a.txt"}],
+                    "nextPageToken": "page-2",
+                })),
+                Some("page-2") => Err(ProviderError::NotFound("dir-1".into())),
+                Some(other) => panic!("意外的分页游标: {other}"),
+            }
+        })
+        .await;
+
+        assert!(matches!(result, Err(ProviderError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn repeated_page_token_is_not_a_complete_listing() {
+        let result = collect_pages("dir-1", |token: Option<String>| async move {
+            match token.as_deref() {
+                None => Ok(json!({
+                    "files": [{"id": "a", "name": "a.txt"}],
+                    "nextPageToken": "loop",
+                })),
+                Some("loop") => Ok(json!({
+                    "files": [{"id": "b", "name": "b.txt"}],
+                    "nextPageToken": "loop",
+                })),
+                Some(other) => panic!("意外的分页游标: {other}"),
+            }
+        })
+        .await;
+
+        match result {
+            Err(ProviderError::Remote { code, message, .. }) => {
+                assert_eq!(code, "incomplete_listing");
+                assert!(message.contains("重复分页游标"), "{message}");
+            }
+            _ => panic!("重复游标必须返回不完整列表错误"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cycling_page_tokens_are_rejected() {
+        let result = collect_pages("dir-1", |token: Option<String>| async move {
+            match token.as_deref() {
+                None => Ok(json!({
+                    "files": [{"id": "a"}],
+                    "nextPageToken": "t1",
+                })),
+                Some("t1") => Ok(json!({
+                    "files": [{"id": "b"}],
+                    "nextPageToken": "t2",
+                })),
+                Some("t2") => Ok(json!({
+                    "files": [{"id": "c"}],
+                    "nextPageToken": "t1",
+                })),
+                Some(other) => panic!("意外的分页游标: {other}"),
+            }
+        })
+        .await;
+
+        match result {
+            Err(ProviderError::Remote { code, .. }) => assert_eq!(code, "incomplete_listing"),
+            _ => panic!("循环游标必须返回不完整列表错误"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pagination_collects_all_pages() {
+        let values = collect_pages("dir-1", |token: Option<String>| async move {
+            match token.as_deref() {
+                None => Ok(json!({
+                    "files": [{"id": "a"}, {"id": "b"}],
+                    "nextPageToken": "page-2",
+                })),
+                Some("page-2") => Ok(json!({
+                    "files": [{"id": "c"}],
+                })),
+                Some(other) => panic!("意外的分页游标: {other}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(values.len(), 3);
     }
 }

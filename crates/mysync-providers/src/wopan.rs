@@ -636,37 +636,9 @@ impl WopanProvider {
     }
 
     /// 列出目录全部条目（忽略 systemDirs，系统目录不参与备份）。
+    /// 整页都重复时返回错误，不把它当作已到末尾。
     async fn list_dir_id(&self, dir_id: &str) -> PResult<Vec<FileItem>> {
-        let mut out = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut finished = false;
-
-        for page in 0..MAX_PAGES {
-            let (items, raw_len) = self.query_page(dir_id, page).await?;
-            let mut fresh = 0usize;
-            for item in items {
-                if seen.insert(item.id.clone()) {
-                    out.push(item);
-                    fresh += 1;
-                }
-            }
-            // 整页都是重复项 = 服务端忽略了 pageNum，视为已到末尾
-            if raw_len < PAGE_SIZE as usize || fresh == 0 {
-                finished = true;
-                break;
-            }
-        }
-
-        if !finished {
-            return Err(ProviderError::remote(
-                "too_many_entries",
-                format!(
-                    "目录 {dir_id} 条目超过 {}，已停止列举",
-                    MAX_PAGES as u64 * PAGE_SIZE as u64
-                ),
-            ));
-        }
-        Ok(out)
+        collect_dir_listing(dir_id, |page| self.query_page(dir_id, page)).await
     }
 
     /// 在目录里按名字找一个直接子项。
@@ -679,8 +651,13 @@ impl WopanProvider {
             }
             let first_id = items.first().map(|item| item.id.clone());
             if page > 0 && first_id == previous_first {
-                // 服务端忽略了 pageNum，正在重复返回同一页：说明到底了
-                return Ok(None);
+                // 服务端忽略了 pageNum，正在重复返回同一页：无法确认目录里没有目标
+                return Err(ProviderError::remote(
+                    "incomplete_listing",
+                    format!(
+                        "联通云盘目录 {dir_id} 第 {page} 页重复，无法确认 {name} 不存在，列表不完整"
+                    ),
+                ));
             }
             previous_first = first_id;
             if raw_len < PAGE_SIZE as usize {
@@ -1379,6 +1356,54 @@ impl StorageProvider for WopanProvider {
     }
 }
 
+/// 逐页收集目录条目。原始条数少于页大小才是明确的结束；
+/// 整页全部是已见过的条目 = 服务端忽略了 pageNum（或重复返回旧页），
+/// 此时不能视为已到末尾，必须报错而不是返回部分列表。
+async fn collect_dir_listing<F, Fut>(dir_id: &str, mut fetch: F) -> PResult<Vec<FileItem>>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = PResult<(Vec<FileItem>, usize)>>,
+{
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut finished = false;
+
+    for page in 0..MAX_PAGES {
+        let (items, raw_len) = fetch(page).await?;
+        let mut fresh = 0usize;
+        for item in items {
+            if seen.insert(item.id.clone()) {
+                out.push(item);
+                fresh += 1;
+            }
+        }
+        if raw_len < PAGE_SIZE as usize {
+            finished = true;
+            break;
+        }
+        if fresh == 0 {
+            return Err(ProviderError::remote(
+                "incomplete_listing",
+                format!(
+                    "联通云盘目录 {dir_id} 第 {page} 页全部重复，列表不完整（已收到 {} 条）",
+                    out.len()
+                ),
+            ));
+        }
+    }
+
+    if !finished {
+        return Err(ProviderError::remote(
+            "too_many_entries",
+            format!(
+                "目录 {dir_id} 条目超过 {}，已停止列举",
+                MAX_PAGES as u64 * PAGE_SIZE as u64
+            ),
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1449,5 +1474,51 @@ mod tests {
         assert_eq!(sign, expected);
         assert_eq!(envelope["body"]["secret"], json!(true));
         assert!(envelope["body"]["param"].as_str().unwrap().len() > 8);
+    }
+
+    fn item(id: &str, name: &str) -> FileItem {
+        FileItem {
+            id: id.to_string(),
+            name: name.to_string(),
+            is_dir: false,
+            size: 0,
+            modified: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_full_page_is_not_treated_as_end() {
+        let result = collect_dir_listing("dir-1", |page: u32| async move {
+            match page {
+                0 | 1 => Ok((
+                    vec![item("1", "a.txt"), item("2", "b.txt")],
+                    PAGE_SIZE as usize,
+                )),
+                other => panic!("不应请求第 {other} 页"),
+            }
+        })
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(ProviderError::Remote { ref code, .. }) if code == "incomplete_listing"
+        ));
+    }
+
+    #[tokio::test]
+    async fn short_page_finishes_listing() {
+        let items = collect_dir_listing("dir-1", |page: u32| async move {
+            match page {
+                0 => Ok((
+                    vec![item("1", "a.txt"), item("2", "b.txt")],
+                    PAGE_SIZE as usize,
+                )),
+                1 => Ok((vec![item("3", "c.txt")], 1)),
+                other => panic!("不应请求第 {other} 页"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(items.len(), 3);
     }
 }

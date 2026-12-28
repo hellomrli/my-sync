@@ -92,6 +92,20 @@ On Linux, all 107 workspace tests, strict all-target Clippy, rustfmt, locked
 CLI/FFI builds, and both the WebDAV and C ABI smoke tests passed. No commercial
 cloud accounts, desktop installations or Android devices were tested in this pass.
 
+## Incomplete ID-Provider Listings: 2026-12-28
+
+Google Drive and Wopan directory listings now fail instead of returning the subset
+collected so far. Unit regressions in `crates/mysync-providers` cover a Drive HTTP
+failure (404 mapped to `NotFound`) in the middle of pagination, a repeated
+`nextPageToken` and a token cycle, plus a Wopan full page containing only already
+seen IDs. A subsequent normal page sequence still completes. Wopan's name lookup
+also errors on a repeated page rather than concluding the requested child is absent.
+No live cloud account was used for these cases; they simulate provider responses.
+
+On Linux, all 113 workspace tests, strict all-target Clippy, and rustfmt passed in
+this pass. No commercial cloud accounts, desktop installations or Android devices
+were tested.
+
 ## Requirement Evidence
 
 ### 1. Backup Reliability

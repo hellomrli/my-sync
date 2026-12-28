@@ -58,6 +58,7 @@
   `DeleteFile` / `GetDownloadUrlV2` / `upload2C`
 - 上传：`https://tjupload.pan.wo.cn/openapi/client/upload2C`，8MiB 分片 multipart
 - 检查点：创建会话和每次确认分片后交给 runtime/index 持久化；刷新后的凭据也持久化。
+- 列表：服务端忽略 `pageNum` 导致整页重复时返回不完整错误（不当作已到末尾）；按名查找也不会据此断定目标不存在。
 - 限制：无 `copy`；无容量查询；`createTime` 按 UTC+8 解释
 - 取 token：官方 App 扫码/短信工具生成 access_token（+ refresh_token），**网页端登录会踢掉挂载**
 
@@ -69,6 +70,7 @@
 - 上传：`uploadType=resumable`，8MiB 分片 `Content-Range`，308 继续，中断后按 `ResumeState` 续传
 - 会话创建/确认分片后持久化检查点；刷新后的 access/refresh token 通过共享凭据存储落盘。
 - 其他：服务端 `copy`；`delete` 文件夹需先递归清空；容量查询 `about?fields=storageQuota`
+- 列表：翻页中途 404 或其它失败、`nextPageToken` 重复/循环、达到条目上限都会返回错误，不返回已收到的部分条目。
 - 限制：**图形化 OAuth 登录未接入**，目前需要在「添加网盘」里粘贴 access/refresh token
   （client_id/secret 来自 Google Cloud 的「桌面应用」凭据）
 
